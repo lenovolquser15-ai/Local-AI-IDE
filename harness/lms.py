@@ -758,12 +758,12 @@ def recommended_safe_cpu_threads(max_cpu_pct=50):
 
 def enforce_cpu_cap(max_cpu_pct=50):
     """Ограничивает процессы llama-server (движок LM Studio) по приоритету и CPU affinity <= max_cpu_pct%,
-    чтобы видеокарта Vulkan работала на 100%, а процессор никогда не грузился выше половины."""
+    чтобы видеокарта Vulkan работала без перегруза процессора и ПК не шумел."""
     try:
         import psutil
         logical = os.cpu_count() or 4
-        pct = max(20, min(80, int(max_cpu_pct or 50)))
-        allowed_cnt = max(2, min(logical, int(round(logical * pct / 100.0))))
+        pct = max(10, min(100, int(max_cpu_pct or 50)))
+        allowed_cnt = max(1, min(logical, int(round(logical * pct / 100.0))))
         cores = list(range(allowed_cnt))
         touched = 0
         for proc in psutil.process_iter(["name"]):
@@ -772,11 +772,16 @@ def enforce_cpu_cap(max_cpu_pct=50):
                 try:
                     proc.cpu_affinity(cores)
                     if os.name == "nt":
-                        proc.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+                        if pct <= 30:
+                            proc.nice(psutil.IDLE_PRIORITY_CLASS)
+                        elif pct < 90:
+                            proc.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+                        else:
+                            proc.nice(psutil.NORMAL_PRIORITY_CLASS)
                     touched += 1
                 except Exception:
                     pass
-        return {"ok": True, "touched": touched, "cores": allowed_cnt, "logical": logical}
+        return {"ok": True, "touched": touched, "cores": allowed_cnt, "logical": logical, "pct": pct}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 

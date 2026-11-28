@@ -200,6 +200,12 @@ def get_latest():
 
 
 def get_summary():
+    disk_sessions = 0
+    try:
+        from . import session as _sess_mod
+        disk_sessions = len(_sess_mod.list_sessions())
+    except Exception:
+        disk_sessions = 0
     with _LOCK:
         uptime = time.time() - _STARTED_AT if _STARTED_AT else 0
         avg_gpu = round(_GPU_TEMP_SUM / _GPU_TEMP_COUNT, 1) if _GPU_TEMP_COUNT else None
@@ -210,6 +216,7 @@ def get_summary():
             "uptime": round(uptime, 1),
             "total_tokens": _TOKENS_TOTAL,
             "total_sessions": _SESSIONS_TOTAL,
+            "stored_sessions": disk_sessions,
             "active_sessions": _ACTIVE_SESSIONS,
             "peak_gpu_temp": peak_gpu,
             "avg_gpu_temp": avg_gpu,

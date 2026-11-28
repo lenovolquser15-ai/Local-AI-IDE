@@ -10,8 +10,12 @@ SPECS = [
     {"profile":"full","name":"ssh_profile","desc":"Профили VPS: list|save|delete|pubkey.","params":{"action":("string","list|save|delete|pubkey"),"name":("string?","имя"),"host":("string?","IP/DNS"),"user":("string?","логин"),"port":("number?","порт"),"key":("string?","ключ")},"required":[]},
     {"profile":"full","name":"ssh_tunnel","desc":"SSH-туннель портов: open|close|list.","params":{"action":("string","open|close|list"),"local_port":("number?","локальный порт"),"remote_port":("number?","порт на VPS"),"remote_host":("string?","адрес на VPS"),"profile":("string?","профиль VPS"),"host":("string?","IP/DNS"),"user":("string?","логин"),"port":("number?","порт"),"key":("string?","ключ"),"pid":("number?","PID для close")},"required":["action"]},
     {"profile":"core","name":"read_file","desc":"Файл с номерами строк.","params":{"path":("string","путь"),"offset":("number","с строки"),"limit":("number","строк")},"required":["path"]},
-    {"profile":"core","name":"write_file","desc":"Записать файл целиком или дописать.","params":{"path":("string","путь"),"content":("string","текст"),"mode":("string?","overwrite|append")},"required":["path","content"]},
-    {"profile":"core","name":"edit_file","desc":"Заменить буквальный фрагмент.","params":{"path":("string","путь"),"find":("string","найти"),"replace":("string","заменить"),"all":("bool","все")},"required":["path","find","replace"]},
+    {"profile":"core","name":"write_file","desc":"Создать или перезаписать файл целиком (или mode='append').","params":{"path":("string","путь"),"content":("string","текст"),"mode":("string?","overwrite|append")},"required":["path","content"]},
+    {"profile":"core","name":"edit_file","desc":"Точечно изменить файл: по фрагменту (find+replace) ИЛИ по строкам (start_line+end_line+replace) ИЛИ пачкой edits=[...].","params":{"path":("string","путь"),"find":("string?","найти"),"replace":("string?","заменить"),"all":("bool?","все"),"start_line":("number?","с строки (1-based)"),"end_line":("number?","по строку"),"edits":("array?","пачка правок")},"required":["path"]},
+    {"profile":"core","name":"make_dir","desc":"Создать папку (в т.ч. вложенную и с пробелами на диске C:\\ и т.д.).","params":{"path":("string","путь к папке")},"required":["path"]},
+    {"profile":"core","name":"move_file","desc":"Переместить или переименовать файл/папку.","params":{"src":("string","откуда"),"dst":("string","куда"),"overwrite":("bool?","перезаписать")},"required":["src","dst"]},
+    {"profile":"full","name":"copy_file","desc":"Скопировать файл или папку.","params":{"src":("string","откуда"),"dst":("string","куда"),"overwrite":("bool?","перезаписать")},"required":["src","dst"]},
+    {"profile":"core","name":"delete_file","desc":"Удалить файл или папку.","params":{"path":("string","путь"),"recursive":("bool?","удалить непустую папку")},"required":["path"]},
     {"profile":"core","name":"grep","desc":"Regex-поиск по файлам.","params":{"pattern":("string","regex"),"path":("string?","где"),"glob":("string","маска"),"context":("number","строк вокруг"),"limit":("number","макс")},"required":["pattern"]},
     {"profile":"core","name":"list_dir","desc":"Файлы в папке.","params":{"path":("string?","папка"),"limit":("number","записей")},"required":[]},
     {"profile":"core","name":"git","desc":"Git: status|diff|log|show|add|commit|branch; push/pull — через shell.","params":{"action":("string","status|diff|log|show|add|commit|branch"),"cwd":("string?","репозиторий"),"path":("string?","файл/папка"),"message":("string?","сообщение коммита"),"all":("bool?","add -A"),"staged":("bool?","diff индекса"),"stat":("bool?","кратко"),"rev":("string?","revision"),"limit":("number?","для log"),"name":("string?","ветка")},"required":["action"]},
@@ -132,18 +136,30 @@ def _fmt_param_sig(spec):
 def text_protocol_doc(profile="core", cfg=None):
     return "\n".join("- %s(%s) — %s" % (s["name"], _fmt_param_sig(s), s["desc"]) for s in entries(profile, cfg))
 
-PROTOCOL_INSTRUCTION = '''РЕЖИМ ИНСТРУМЕНТОВ БЕЗ NATIVE TOOL_USE (ТЕКСТОВЫЙ ПРОТОКОЛ):
-У этой модели выключен или недоступен API tool_calls, поэтому вызывай инструменты прямо в тексте ответа.
+PROTOCOL_INSTRUCTION = '''РЕЖИМ ИНСТРУМЕНТОВ БЕЗ NATIVE TOOL_USE (ТЕКСТОВЫЙ / XML ПРОТОКОЛ):
+У этой модели вызывай инструменты прямо в тексте ответа (НЕ пиши код просто в markdown пользователю, если нужно создать или изменить файл — обязательно вызови write_file или edit_file!).
 Правила:
-1. Чтобы вызвать один инструмент, выведи JSON-объект (можно внутри <tool_call>...</tool_call> или чисто JSON):
-   {"tool":"shell","args":{"cmd":"Get-ChildItem"},"note":"проверяю файлы"}
-2. Чтобы вызвать сразу несколько инструментов за один шаг:
-   {"tools":[{"tool":"read_file","args":{"path":"app.py"}},{"tool":"grep","args":{"pattern":"def main"}}],"note":"читаю код"}
-3. Параметры со звёздочкой (name*) обязательны. Строго экранируй кавычки и переносы строк (\\n) внутри JSON.
-4. НЕ выдумывай вывод команд — останови генерацию сразу после JSON вызова и дождись реального ответа системы вида `[имя_инструмента] -> {...}`.
-5. Когда задача полностью решена и проверена, ответь:
-   {"final":"Твой подробный итоговый ответ пользователю на русском языке"}
-   (или напиши чистый итоговый ответ без тегов <tool_call> и без поля "tool").'''
+1. Для записи или правки файлов лучше всего используй XML-теги (в них НЕ нужно экранировать кавычки и переносы строк!):
+   <write_file>
+   <path>main.py</path>
+   <content>
+   def hello():
+       print("Привет!")
+   </content>
+   </write_file>
+   или точечная замена:
+   <edit_file>
+   <path>main.py</path>
+   <find>print("Привет!")</find>
+   <replace>print("Готово!")</replace>
+   </edit_file>
+2. Также можно вызывать любой инструмент JSON-объектом (или внутри <tool_call>...</tool_call>):
+   {"tool":"read_file","args":{"path":"main.py"}}
+   {"tool":"shell","args":{"cmd":"Get-ChildItem"},"note":"смотрю файлы"}
+3. Несколько инструментов за один шаг:
+   {"tools":[{"tool":"list_dir","args":{}},{"tool":"read_file","args":{"path":"app.py"}}]}
+4. НЕ выдумывай вывод команд и НЕ говори «файл изменён», пока реально не вызвал write_file / edit_file и не получил ответ `[write_file] -> {"ok": true, ...}`.
+5. Когда задача полностью выполнена и проверена, дай итоговый ответ пользователю на русском языке (чистым текстом без тегов инструментов или `{"final":"..."}`).'''
 GOAL_INSTRUCTION='''РЕЖИМ ЦЕЛИ:
 - Цель не закончена, пока не вызван finish_goal.
 - ЦЕЛЬ разбита на чеклист пунктов (он в сообщении). Проверяй КАЖДЫЙ пункт реальным инструментом (вывод команды, содержимое файла, скриншот), а не по памяти.
@@ -167,7 +183,12 @@ def build_system_prompt(cfg, profile="core", vision=False, tools_doc=True):
     if profiles:
         env["vps_profiles"] = "; ".join("%s: %s@%s:%s" % (k, v.get("user") or "root", v.get("host"), v.get("port") or 22)
                                         for k, v in profiles.items())
-    notes=["Для локальной автоматизации используй PowerShell.","Для VPS используй SSH-ключ или ssh-agent; пароль не сохраняй. Сохранённые профили — ssh_profile action='list'."]
+    notes=[
+        "Для работы с файлами и папками на ПК используй прямые инструменты make_dir, write_file, edit_file (поддерживает find/replace и start_line/end_line), move_file, delete_file, read_file, list_dir — они надёжно работают с русскими путями и пробелами без ошибок экранирования PowerShell.",
+        "Если пользователь просит создать папку/файл в конкретном месте (например 'на диске C', 'на рабочем столе') — передавай точный абсолютный путь (например 'C:\\my light vpn' или 'Desktop\\...'), не подменяй его другой папкой.",
+        "Для локальной автоматизации команд используй PowerShell (пути с пробелами всегда бери в кавычки).",
+        "Для VPS используй SSH-ключ или ssh-agent; пароль не сохраняй. Сохранённые профили — ssh_profile action='list'.",
+    ]
     style=["Отвечай по-русски и по делу.","Сначала действуй инструментом, потом сообщай результат.","Не говори «готово» без проверки.","Если запрос означает подключение к VPS, извлеки реквизиты и вызови ssh_connect.","Если вызов не сработал — не повторяй его: смени тактику или найди решение через web_search/web_fetch.","Состояние репозитория проверяй инструментом git (status/diff/log); сохраняй работу через git add и git commit. Push и pull — только по явной просьбе пользователя."]
     tools_part = ("\n\nИНСТРУМЕНТЫ:\n" + text_protocol_doc(profile, cfg)) if tools_doc else ""
     built = "Ты — LocalHarness, локальный агент.\n\nОКРУЖЕНИЕ:\n"+"\n".join("- %s: %s"%x for x in env.items())+"\n\n"+"\n".join("- "+n for n in notes)+tools_part+"\n\nСТИЛЬ:\n"+"\n".join("- "+s for s in style)+"\n"+("" if vision else "Скриншот виден пользователю, но текстовая модель его не видит.")

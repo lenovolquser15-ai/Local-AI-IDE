@@ -383,12 +383,33 @@ function _parseResultText(raw) {
 
 function _renderDiffHtml(diffText) {
   if (!diffText) return '<div class="diff-line">Изменения без текстового диффа</div>';
+  let oldLn = 0;
+  let newLn = 0;
   return String(diffText).split('\n').map((ln) => {
+    if (ln.startsWith('---') || ln.startsWith('+++')) {
+      return '<div class="diff-line hunk"><span class="diff-ln">···</span><span class="diff-src">' + esc(ln) + '</span></div>';
+    }
+    const hm = ln.match(/^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/);
+    if (hm) {
+      oldLn = parseInt(hm[1], 10) || 1;
+      newLn = parseInt(hm[2], 10) || 1;
+      return '<div class="diff-line hunk"><span class="diff-ln">@@</span><span class="diff-src">' + esc(ln) + '</span></div>';
+    }
     let cls = 'diff-line';
-    if (ln.startsWith('+++') || ln.startsWith('---') || ln.startsWith('@@')) cls += ' hunk';
-    else if (ln.startsWith('+')) cls += ' add';
-    else if (ln.startsWith('-')) cls += ' del';
-    return '<div class="' + cls + '">' + esc(ln || ' ') + '</div>';
+    let numTxt = '';
+    if (ln.startsWith('+')) {
+      cls += ' add';
+      numTxt = oldLn || newLn ? String(newLn++) : '+';
+    } else if (ln.startsWith('-')) {
+      cls += ' del';
+      numTxt = oldLn || newLn ? String(oldLn++) : '-';
+    } else {
+      if (oldLn || newLn) {
+        numTxt = String(newLn++);
+        oldLn++;
+      }
+    }
+    return '<div class="' + cls + '"><span class="diff-ln">' + esc(numTxt) + '</span><span class="diff-src">' + esc(ln || ' ') + '</span></div>';
   }).join('');
 }
 
@@ -655,7 +676,8 @@ function toolLine(ev, open) {
     const plusHtml = info.added != null ? `<span class="dive-plus">+${info.added}</span>` : '';
     const minusHtml = info.removed != null ? `<span class="dive-minus">-${info.removed}</span>` : '';
     const sizeHtml = info.fsize ? `<span class="dive-fsize">${esc(info.fsize)}</span>` : '';
-    head.innerHTML = `<span class="dive-step-ico">${_EDIT_SVG}</span>`
+    head.innerHTML = `<span class="dive-step-ico dive-chev">${open ? '⌄' : '›'}</span>`
+      + `<span class="dive-step-ico">${_EDIT_SVG}</span>`
       + `<span class="dive-kind">Edit</span><span class="dive-dot">·</span>`
       + `<span class="dive-fname" title="${esc((info.fileEdit && info.fileEdit.path) || argsObj.path || '')}">${esc(info.fname)}</span>`
       + sizeHtml + plusHtml + minusHtml;
@@ -671,10 +693,18 @@ function toolLine(ev, open) {
     head.onclick = (e) => {
       if (e.target.classList.contains('dive-fname') && info.fileEdit) {
         e.stopPropagation();
-        openReviewModal({ files_changed: 1, insertions: info.added || 0, deletions: info.removed || 0, files: [info.fileEdit] });
+        const agg = _effectiveTurnChanges(null) || {
+          files_changed: 1,
+          insertions: info.added || 0,
+          deletions: info.removed || 0,
+          files: [info.fileEdit],
+        };
+        openReviewModal(agg, null, lastSteps, lastRounds, info.fileEdit.path || info.fileEdit.rel_path);
         return;
       }
       diffCard.hidden = !diffCard.hidden;
+      const ch = head.querySelector('.dive-chev');
+      if (ch) ch.textContent = diffCard.hidden ? '›' : '⌄';
     };
     step.append(head, diffCard);
   } else if (info.mode === 'cmd') {
@@ -943,7 +973,104 @@ function goalBand(ev) {
   state.textContent = pair[0];
   text.textContent = pair[1];
   if (ev.state === 'closed') state.classList.add(ev.achieved ? 'done' : 'stop');
-  if (ev.state === 'exhausted') state.classList.add('stop');
+  if (ev.state === 'exhausted') {
+    state.classList.add('stop');
+    window._lastExhaustedGoal = {
+      objective: ev.objective || '',
+      criteria: ev.criteria || '',
+      rounds: ev.rounds || 0,
+    };
+    if ($('#goalContinueBtn')) $('#goalContinueBtn').hidden = false;
+  } else if (ev.state === 'started' || ev.state === 'continue' || ev.state === 'closed') {
+    if ($('#goalContinueBtn')) $('#goalContinueBtn').hidden = true;
+  }
+}
+
+async function continueExhaustedGoal(extraRounds = 20) {
+  if (running || !sessionId) return;
+  const g = window._lastExhaustedGoal || {};
+  running = true;
+  turn = null; resetStream(); dropDive(); closeBand();
+  $('#trace').innerHTML = '';
+  if ($('#goalContinueBtn')) $('#goalContinueBtn').hidden = true;
+  $('#goalBand').hidden = false;
+  $('#stopBtn').disabled = false;
+  $('#send').disabled = true;
+  $('#stat').textContent = 'продолжаю цель (+' + extraRounds + ' подходов)…';
+  try {
+    const body = {
+      session: sessionId,
+      mode: 'goal',
+      continue_goal: true,
+      rounds: extraRounds,
+      objective: g.objective || '',
+      criteria: g.criteria || '',
+      text: 'Продолжай выполнение цели с того места, где остановился. Заверши оставшиеся шаги, проверь результат и вызови finish_goal.',
+    };
+    const res = await api('/api/chat', body);
+    if (res.session !== sessionId) sessionId = res.session;
+    since = 0;
+    stream(sessionId);
+  } catch (err) {
+    pushNotice(err.message, 'bad');
+    running = false;
+    $('#send').disabled = false;
+    $('#stopBtn').disabled = true;
+    if ($('#goalContinueBtn')) $('#goalContinueBtn').hidden = false;
+  }
+}
+if ($('#goalContinueBtn')) {
+  $('#goalContinueBtn').onclick = () => continueExhaustedGoal(20);
+}
+
+let turnFileEdits = [];
+
+function _effectiveTurnChanges(evChanges) {
+  if (evChanges && Array.isArray(evChanges.files) && Number(evChanges.files_changed || evChanges.files.length) > 0) {
+    return {
+      files_changed: Number(evChanges.files_changed || evChanges.files.length),
+      insertions: Number(evChanges.insertions || 0),
+      deletions: Number(evChanges.deletions || 0),
+      files: evChanges.files,
+    };
+  }
+  if (!turnFileEdits.length) return evChanges || null;
+  const byPath = new Map();
+  turnFileEdits.forEach((fe) => {
+    if (!fe || !(fe.path || fe.rel_path || fe.name)) return;
+    const addN = Number(fe.added || 0);
+    const remN = Number(fe.removed || 0);
+    if (addN === 0 && remN === 0 && !fe.diff && fe.status !== 'deleted' && fe.status !== 'added') return;
+    const key = String(fe.path || fe.rel_path || fe.name).toLowerCase();
+    const prev = byPath.get(key);
+    if (!prev) {
+      byPath.set(key, {
+        path: fe.path || '',
+        rel_path: fe.rel_path || fe.name || '',
+        name: fe.name || fe.rel_path || 'file',
+        size_bytes: Number(fe.size_bytes || 0),
+        status: fe.status || 'modified',
+        added: addN,
+        removed: remN,
+        diff: fe.diff || '',
+      });
+    } else {
+      prev.size_bytes = Number(fe.size_bytes || prev.size_bytes || 0);
+      if (fe.status === 'deleted') prev.status = 'deleted';
+      // Храним актуальный дифф последнего шага без бесконечной склейки одинаковых правок
+      prev.added = addN || prev.added;
+      prev.removed = remN || prev.removed;
+      if (fe.diff) prev.diff = fe.diff;
+    }
+  });
+  const files = Array.from(byPath.values());
+  if (!files.length) return evChanges || null;
+  return {
+    files_changed: files.length,
+    insertions: files.reduce((s, f) => s + f.added, 0),
+    deletions: files.reduce((s, f) => s + f.removed, 0),
+    files,
+  };
 }
 
 /* ---------- event router ---------- */
@@ -957,6 +1084,7 @@ function render(ev, replayed) {
   }
   switch (ev.type) {
     case 'user':
+      turnFileEdits = [];
       turn = null; dropDive(); resetStream(); closeBand();
       pushUser(ev.text, ev.images);
       break;
@@ -967,23 +1095,35 @@ function render(ev, replayed) {
     case 'speed': showSpeed(ev); break;
     case 'goal': goalBand(ev); break;
     case 'tool_start': diveToolStart(ev); break;
-    case 'tool': resetStream(); toolLine(ev, false); break;
+    case 'tool':
+      resetStream();
+      if (ev.file_edit) turnFileEdits.push(ev.file_edit);
+      toolLine(ev, false);
+      break;
     case 'question': case 'approve': resetStream(); closeDive(); askBand(ev); break;
     case 'notice': pushNotice(ev.text, 'warn'); break;
     case 'context': paintContext(ev); break;
     case 'compact': pushNotice('контекст сжат: свёрнуто ходов — ' + ev.folded_turns
       + (ev.before ? ' · ' + fmtTok(ev.before) + '→' + fmtTok(ev.after) + ' ток' : ''), 'warn compact'); break;
     case 'error': resetStream(); closeDive(); pushNotice('сбой: ' + ev.text, 'bad'); break;
-    case 'stopped':
+    case 'stopped': {
       resetStream(); closeDive(); pushNotice('остановлено', 'warn');
+      const stopChanges = _effectiveTurnChanges(ev && ev.changes);
+      if (stopChanges && stopChanges.files_changed > 0) {
+        renderChangesSummaryBar(stopChanges, ev && ev.goal, ev && ev.steps, ev && ev.rounds);
+      }
+      turnFileEdits = [];
       finishRun(ev || {});
       break;
-    case 'done':
+    }
+    case 'done': {
       closeDive();
       finishAnswer(md(ev.text), 'модель · ' + (ev.protocol === 'json' ? 'без tool_use' : 'native'), ev.text);
-      if ((ev.changes && ev.changes.files_changed > 0) || ev.goal) {
-        renderChangesSummaryBar(ev.changes, ev.goal, ev.steps, ev.rounds);
+      const effChanges = _effectiveTurnChanges(ev.changes);
+      if ((effChanges && effChanges.files_changed > 0) || ev.goal) {
+        renderChangesSummaryBar(effChanges, ev.goal, ev.steps, ev.rounds);
       }
+      turnFileEdits = [];
       if (!replayed && typeof onVoiceCallAnswer === 'function' && ev.text) {
         const handledByCall = onVoiceCallAnswer(ev.text);
         if (!handledByCall && typeof speakAnswer === 'function') speakAnswer(ev.text);
@@ -992,6 +1132,7 @@ function render(ev, replayed) {
       }
       finishRun(ev);
       break;
+    }
     default: break;
   }
 }
@@ -1103,6 +1244,8 @@ async function openSession(id) {
   sessionId = id;
   since = 0;
   userTurnCount = 0;
+  turnFileEdits = [];
+  window._lastExhaustedGoal = null;
   turn = null; resetStream(); dropDive(); closeBand();
   thread.innerHTML = '';
   $('#trace').innerHTML = '';
@@ -1118,7 +1261,7 @@ async function openSession(id) {
   $('#send').disabled = false;
   document.querySelectorAll('.session').forEach((el) => el.classList.toggle('active', el.dataset.id === id));
   const data = await api('/api/history?session=' + encodeURIComponent(id));
-  const title = (data.meta && data.meta.title) || 'новая сессия';
+  const title = (data.meta && data.meta.title) || 'Новый чат';
   $('#sessionTitle').textContent = title;
   if (typeof syncHeaderWorkspaceChip === 'function') {
     syncHeaderWorkspaceChip((data.meta && data.meta.workspace) || '');
@@ -1438,7 +1581,7 @@ async function refreshState() {
     + (broken.length ? '\n' + broken.map((p) => p.file + ': ' + p.error).join('\n') : '');
   renderSessions();
   const current = (st.sessions || []).find((row) => row.id === sessionId);
-  if (current) $('#sessionTitle').textContent = current.title;
+  if (current) $('#sessionTitle').textContent = current.title || 'Новый чат';
 
   const hasLoaded = !!(st.model_loaded || (st.lms_loaded && st.lms_loaded.length));
   const headUnload = $('#headUnloadBtn');
@@ -1585,10 +1728,10 @@ function _buildSessionRowEl(row) {
     try {
       await api('/api/session/delete', { session: row.id });
       if (sessionId === row.id) {
-        const res = await api('/api/new', { title: '' });
-        await openSession(res.session);
+        await createFreshChat();
+      } else {
+        await refreshState();
       }
-      await refreshState();
     } catch (err) { pushNotice(err.message, 'bad'); }
   };
 
@@ -3329,13 +3472,54 @@ $('#stopBtn').onclick = async () => {
     $('#send').disabled = false;
   }
 };
-$('#newChat').onclick = async () => {
-  const res = await api('/api/new', { title: '' });
-  await openSession(res.session);
-  $('#sessionTitle').textContent = 'новая сессия';
-  $('#input').focus();
-  refreshState();
-};
+async function createFreshChat(explicitWsPath) {
+  try {
+    const hasExplicitWs = explicitWsPath !== undefined;
+    const cleanWs = hasExplicitWs
+      ? String(explicitWsPath || '').trim()
+      : String((stateCache && stateCache.workspace) || '').trim();
+    if (hasExplicitWs) {
+      await api('/api/workspace/select', { path: cleanWs });
+    }
+    // Сбрасываем поиск и разворачиваем целевую группу, чтобы новый чат сразу появился в списке
+    if ($('#sessionSearch') && $('#sessionSearch').value) {
+      $('#sessionSearch').value = '';
+    }
+    const targetKey = _wsKey(cleanWs);
+    wsCollapsedMap[targetKey] = false;
+    localStorage.setItem('lh.wsCollapsed', JSON.stringify(wsCollapsedMap));
+
+    // Очищаем состояние предыдущего чата (Goal Mode, прикрепления, буфер правок)
+    clearAttached();
+    turnFileEdits = [];
+    window._lastExhaustedGoal = null;
+    if ($('#goalMode')) $('#goalMode').checked = false;
+    if ($('#goalCriteria')) {
+      $('#goalCriteria').value = '';
+      $('#goalCriteria').hidden = true;
+    }
+    if ($('#goalBand')) $('#goalBand').hidden = true;
+
+    const payload = hasExplicitWs ? { title: '', workspace: cleanWs } : { title: '' };
+    const res = await api('/api/new', payload);
+    if (currentView !== 'chat') setView('chat');
+    await refreshState();
+    await openSession(res.session);
+    $('#sessionTitle').textContent = 'Новый чат';
+    document.querySelectorAll('.session').forEach((el) => {
+      const isAct = el.dataset.id === res.session;
+      el.classList.toggle('active', isAct);
+      if (isAct) el.scrollIntoView({ block: 'nearest' });
+    });
+    $('#input')?.focus();
+    return res.session;
+  } catch (err) {
+    pushNotice(err.message, 'bad');
+    return null;
+  }
+}
+
+$('#newChat').onclick = () => createFreshChat();
 $('#sessionSearch').oninput = () => {
   const edit = $('#sessions .session-edit');
   if (edit) edit.parentNode.replaceChildren();
@@ -3492,10 +3676,16 @@ $('#thinkBtn').onclick = () => {
   $('#thinkBtn').classList.toggle('off', off);
   $('#thinkBtn').setAttribute('aria-pressed', off ? 'false' : 'true');
 };
-document.querySelector('.right-head').onclick = () => {
-  app.classList.toggle('no-right');
-  localStorage.setItem('lh.noright', app.classList.contains('no-right') ? '1' : '0');
-};
+function toggleRightPanel() {
+  const hidden = app.classList.toggle('no-right');
+  localStorage.setItem('lh.noright', hidden ? '1' : '0');
+  if ($('#rightToggleBtn')) $('#rightToggleBtn').classList.toggle('off', hidden);
+}
+document.querySelector('.right-head').onclick = toggleRightPanel;
+if ($('#rightToggleBtn')) {
+  $('#rightToggleBtn').onclick = toggleRightPanel;
+  $('#rightToggleBtn').classList.toggle('off', localStorage.getItem('lh.noright') === '1');
+}
 
 document.querySelectorAll('.view-tab').forEach((b) => {
   b.onclick = () => setView(b.dataset.view);
@@ -3968,17 +4158,60 @@ function fillThermalModal(th) {
   const usedGb = th.vram_used_mb ? (th.vram_used_mb / 1024).toFixed(1) : '0.0';
   const totGb = th.vram_total_mb ? (th.vram_total_mb / 1024).toFixed(1) : '0.0';
   if ($('#tmetricVram')) $('#tmetricVram').textContent = usedGb + ' / ' + totGb + ' ГБ';
-  if ($('#tmetricGovernor')) $('#tmetricGovernor').textContent = th.throttle_active ? 'Троттлинг 🧊' : 'В норме';
+  if ($('#tmetricGovernor')) {
+    $('#tmetricGovernor').textContent = th.quiet_mode
+      ? (th.quiet_pause_needed ? '❄️ Авто-пауза' : '❄️ Тихий режим')
+      : (th.throttle_active ? 'Троттлинг 🧊' : 'В норме');
+  }
   if ($('#tmetricGovernorSub')) {
-    $('#tmetricGovernorSub').textContent = th.throttle_active
-      ? ('Задержка: ' + (th.throttle_delay * 1000).toFixed(0) + ' мс/токен')
-      : 'Снижение скорости не требуется';
+    $('#tmetricGovernorSub').textContent = th.quiet_mode
+      ? ('≤' + (th.quiet_max_temp || 68) + '°C · нагрузка ≤' + (th.quiet_max_load || 40) + '% · ' + (th.throttle_delay * 1000).toFixed(0) + ' мс')
+      : (th.throttle_active
+          ? ('Задержка: ' + (th.throttle_delay * 1000).toFixed(0) + ' мс/токен')
+          : 'Снижение скорости не требуется');
   }
   if ($('#thermalModalDesc')) $('#thermalModalDesc').textContent = th.message || 'Датчик работает штатно.';
+  syncQuietModeUi(th);
+}
+
+function syncQuietModeUi(th) {
+  const qOn = !!(th && th.quiet_mode);
+  const qMax = Number((th && th.quiet_max_temp) || 68);
+  const qLoad = Number((th && th.quiet_max_load) || 40);
+  const qPause = !!(th && th.quiet_pause_needed);
+  const qPill = $('#quietModePill');
+  const qPillTxt = $('#quietPillTxt');
+  if (qPill && qPillTxt) {
+    qPill.classList.toggle('active', qOn && !qPause);
+    qPill.classList.toggle('cooling', qOn && qPause);
+    qPillTxt.textContent = qOn
+      ? (qPause ? ('Охлажд. ≤' + qMax + '°C') : ('Тихий ≤' + qMax + '°C · ' + qLoad + '%'))
+      : 'Тихий';
+    qPill.title = qOn
+      ? ('Тихий фоновый режим ВКЛ (лимит ' + qMax + '°C, макс. нагрузка ' + qLoad + '%). Нажми для настройки.')
+      : 'Тихий фоновый режим: медленнее, но ПК не греется (авто-контроль температуры и нагрузки)';
+  }
+  const tog = $('#quietBgModeToggle');
+  if (tog && document.activeElement !== tog) tog.checked = qOn;
+  const rng = $('#quietMaxTempRange');
+  if (rng && document.activeElement !== rng) rng.value = String(qMax);
+  const bdg = $('#quietMaxTempBadge');
+  if (bdg) bdg.textContent = 'макс. ' + qMax + '°C';
+  document.querySelectorAll('#quietTempPresets .ctx-preset-pill').forEach((btn) => {
+    btn.classList.toggle('active', Number(btn.dataset.qtemp) === qMax);
+  });
+  const lrng = $('#quietMaxLoadRange');
+  if (lrng && document.activeElement !== lrng) lrng.value = String(qLoad);
+  const lbdg = $('#quietMaxLoadBadge');
+  if (lbdg) lbdg.textContent = 'нагр. ≤' + qLoad + '%';
+  document.querySelectorAll('#quietLoadPresets .ctx-preset-pill').forEach((btn) => {
+    btn.classList.toggle('active', Number(btn.dataset.qload) === qLoad);
+  });
 }
 
 function renderThermalState(th) {
   if (!th) return;
+  syncQuietModeUi(th);
   const pill = $('#gpuThermalPill');
   if (pill) {
     if (th.has_gpu && th.temp_c != null) {
@@ -4123,25 +4356,101 @@ if (!thermalBgTimerId) {
   thermalBgTimerId = setInterval(refreshThermalLive, 3000);
 }
 
-if ($('#gpuThermalPill')) {
-  $('#gpuThermalPill').onclick = async () => {
-    try {
-      const th = await api('/api/thermal/status?force=1');
-      if (!th) return;
+async function openThermalDialog() {
+  try {
+    const th = await api('/api/thermal/status?force=1');
+    if (th) {
       renderThermalState(th);
       fillThermalModal(th);
-      const dlg = $('#gpuThermalDialog');
-      if (dlg && !dlg.open) dlg.showModal();
-      stopThermalModalTimer();
-      thermalModalTimerId = setInterval(async () => {
-        if (!dlg || !dlg.open) { stopThermalModalTimer(); return; }
-        await refreshThermalLive();
-      }, 1500);
-    } catch (e) {
-      pushNotice('Не удалось прочитать датчики GPU: ' + e.message, 'warn');
     }
+    const dlg = $('#gpuThermalDialog');
+    if (dlg && !dlg.open) dlg.showModal();
+    stopThermalModalTimer();
+    thermalModalTimerId = setInterval(async () => {
+      if (!dlg || !dlg.open) { stopThermalModalTimer(); return; }
+      await refreshThermalLive();
+    }, 1500);
+  } catch (e) {
+    pushNotice('Не удалось прочитать датчики GPU: ' + e.message, 'warn');
+  }
+}
+
+if ($('#gpuThermalPill')) {
+  $('#gpuThermalPill').onclick = openThermalDialog;
+}
+if ($('#quietModePill')) {
+  $('#quietModePill').onclick = openThermalDialog;
+}
+async function saveQuietModeSettings(enabled, maxTemp, maxLoad) {
+  const clampedT = Math.max(45, Math.min(85, Math.round(Number(maxTemp) || 68)));
+  const clampedL = Math.max(10, Math.min(100, Math.round(Number(maxLoad != null ? maxLoad : ($('#quietMaxLoadRange') && $('#quietMaxLoadRange').value)) || 40)));
+  await api('/api/config', {
+    config: { quiet_bg_mode: !!enabled, quiet_max_temp: clampedT, quiet_max_load: clampedL },
+    auto_reload: false,
+  });
+  await refreshThermalLive();
+  pushNotice(
+    enabled
+      ? ('❄️ Тихий фоновый режим: макс. ' + clampedT + '°C · нагрузка ≤' + clampedL + '%')
+      : 'Тихий фоновый режим выключен (обычная скорость)',
+    'ok'
+  );
+}
+if ($('#quietBgModeToggle')) {
+  $('#quietBgModeToggle').onchange = async (e) => {
+    const maxT = Number(($('#quietMaxTempRange') && $('#quietMaxTempRange').value) || 68);
+    const maxL = Number(($('#quietMaxLoadRange') && $('#quietMaxLoadRange').value) || 40);
+    await saveQuietModeSettings(e.target.checked, maxT, maxL);
   };
 }
+if ($('#quietMaxTempRange')) {
+  $('#quietMaxTempRange').oninput = (e) => {
+    const v = Number(e.target.value) || 68;
+    if ($('#quietMaxTempBadge')) $('#quietMaxTempBadge').textContent = 'макс. ' + v + '°C';
+    document.querySelectorAll('#quietTempPresets .ctx-preset-pill').forEach((btn) => {
+      btn.classList.toggle('active', Number(btn.dataset.qtemp) === v);
+    });
+  };
+  $('#quietMaxTempRange').onchange = async (e) => {
+    const v = Number(e.target.value) || 68;
+    const on = $('#quietBgModeToggle') ? $('#quietBgModeToggle').checked : true;
+    await saveQuietModeSettings(on, v);
+  };
+}
+document.querySelectorAll('#quietTempPresets .ctx-preset-pill').forEach((btn) => {
+  btn.onclick = async () => {
+    const v = Number(btn.dataset.qtemp) || 68;
+    if ($('#quietMaxTempRange')) $('#quietMaxTempRange').value = String(v);
+    if ($('#quietMaxTempBadge')) $('#quietMaxTempBadge').textContent = 'макс. ' + v + '°C';
+    const on = $('#quietBgModeToggle') ? $('#quietBgModeToggle').checked : true;
+    await saveQuietModeSettings(on, v);
+  };
+});
+if ($('#quietMaxLoadRange')) {
+  $('#quietMaxLoadRange').oninput = (e) => {
+    const v = Number(e.target.value) || 40;
+    if ($('#quietMaxLoadBadge')) $('#quietMaxLoadBadge').textContent = 'нагр. ≤' + v + '%';
+    document.querySelectorAll('#quietLoadPresets .ctx-preset-pill').forEach((btn) => {
+      btn.classList.toggle('active', Number(btn.dataset.qload) === v);
+    });
+  };
+  $('#quietMaxLoadRange').onchange = async (e) => {
+    const v = Number(e.target.value) || 40;
+    const maxT = Number(($('#quietMaxTempRange') && $('#quietMaxTempRange').value) || 68);
+    const on = $('#quietBgModeToggle') ? $('#quietBgModeToggle').checked : true;
+    await saveQuietModeSettings(on, maxT, v);
+  };
+}
+document.querySelectorAll('#quietLoadPresets .ctx-preset-pill').forEach((btn) => {
+  btn.onclick = async () => {
+    const v = Number(btn.dataset.qload) || 40;
+    if ($('#quietMaxLoadRange')) $('#quietMaxLoadRange').value = String(v);
+    if ($('#quietMaxLoadBadge')) $('#quietMaxLoadBadge').textContent = 'нагр. ≤' + v + '%';
+    const maxT = Number(($('#quietMaxTempRange') && $('#quietMaxTempRange').value) || 68);
+    const on = $('#quietBgModeToggle') ? $('#quietBgModeToggle').checked : true;
+    await saveQuietModeSettings(on, maxT, v);
+  };
+});
 if ($('#gpuDialogClose')) {
   $('#gpuDialogClose').onclick = () => {
     stopThermalModalTimer();
@@ -4555,7 +4864,7 @@ async function refreshDashboard() {
     if ($('#dashDiskNetSub')) $('#dashDiskNetSub').textContent = '↓' + Math.round(latest.net_rx_kbps || 0) + ' ↑' + Math.round(latest.net_tx_kbps || 0) + ' КБ/с';
 
     $('#dashTokens').textContent = (summary.total_tokens || 0).toLocaleString('ru-RU');
-    $('#dashSessions').textContent = summary.total_sessions || 0;
+    $('#dashSessions').textContent = Math.max(summary.stored_sessions || 0, summary.total_sessions || 0);
     if ($('#dashSessionsSub')) $('#dashSessionsSub').textContent = 'активно: ' + (summary.active_sessions || 0) + ' · инстр.: ' + (summary.tool_calls || 0);
     $('#dashPeakGpu').textContent = summary.peak_gpu_temp != null ? summary.peak_gpu_temp + '°C' : '--°C';
     $('#dashAvgGpu').textContent = summary.avg_gpu_temp != null ? Math.round(summary.avg_gpu_temp) + '°C' : '--°C';
@@ -6801,19 +7110,74 @@ if ($('#trainBenchGgufBtn')) {
   };
 }
 
-/* ---------- IDE Workspace File Explorer (#viewFiles) & Slash-Command Palette ---------- */
+/* ---------- IDE Workspace & Local PC File Explorer (#viewFiles) & Slash-Command Palette ---------- */
 let ideCurDir = '';
 let ideCurFile = '';
 let ideCurRev = null;
 let ideRootAbs = '';
+let ideLocalRoot = '';
+let ideDirty = false;
+let ideParentRoot = '';
+
+function _ideQuerySuffix() {
+  return ideLocalRoot ? ('&root=' + encodeURIComponent(ideLocalRoot)) : '';
+}
+
+function _updateIdeLineNumbers() {
+  const ta = $('#filesEditorArea');
+  const gutter = $('#filesLineNums');
+  if (!ta || !gutter) return;
+  const cnt = Math.max(1, (ta.value || '').split('\n').length);
+  if (gutter.dataset.count !== String(cnt)) {
+    gutter.dataset.count = String(cnt);
+    const nums = [];
+    for (let i = 1; i <= cnt; i++) nums.push(i);
+    gutter.textContent = nums.join('\n');
+  }
+  gutter.scrollTop = ta.scrollTop;
+}
+
+function _setIdeDirty(dirty) {
+  ideDirty = !!dirty;
+  const btn = $('#filesSaveBtn');
+  if (btn && ideCurFile) {
+    btn.textContent = ideDirty ? '💾 Сохранить ● (Ctrl+S)' : '💾 Сохранить (Ctrl+S)';
+  }
+}
+
+async function setIdeCustomRoot(newRoot) {
+  ideLocalRoot = String(newRoot || '').trim();
+  ideCurDir = '';
+  if ($('#filesRootInput')) $('#filesRootInput').value = ideLocalRoot;
+  await refreshIdeFiles('');
+}
+
+async function openIdeAbsFile(absPath) {
+  const clean = String(absPath || '').trim();
+  if (!clean) return;
+  const norm = clean.replace(/\//g, '\\');
+  const lastSep = norm.lastIndexOf('\\');
+  if (lastSep <= 0) return;
+  const dirPart = norm.slice(0, lastSep) + (lastSep === 2 && norm[1] === ':' ? '\\' : '');
+  const filePart = norm.slice(lastSep + 1);
+  ideLocalRoot = dirPart;
+  ideCurDir = '';
+  if ($('#filesRootInput')) $('#filesRootInput').value = dirPart;
+  await refreshIdeFiles('');
+  await openIdeFile(filePart);
+}
 
 async function refreshIdeFiles(dirPath) {
   if (dirPath !== undefined) ideCurDir = dirPath;
   try {
     const st = await api('/api/files/status');
     if (st && st.ok) {
-      ideRootAbs = st.root || '';
-      if ($('#filesRootLabel')) $('#filesRootLabel').textContent = 'рабочая папка: ' + (st.root || 'work');
+      if (!ideLocalRoot) {
+        ideRootAbs = st.root || '';
+        if ($('#filesRootInput') && document.activeElement !== $('#filesRootInput')) {
+          $('#filesRootInput').value = ideRootAbs;
+        }
+      }
       if ($('#filesPairChip')) {
         if (st.lan_access && st.display) {
           $('#filesPairChip').className = 'sec-chip ok';
@@ -6831,16 +7195,25 @@ async function refreshIdeFiles(dirPath) {
         }
       }
     }
-    if ($('#filesCrumbs')) {
-      $('#filesCrumbs').textContent = '📁 /' + ideCurDir + (ideCurDir ? '  (клик — вверх ↑)' : '');
-    }
-    const listing = await api('/api/files/list?path=' + encodeURIComponent(ideCurDir));
+    const listing = await api('/api/files/list?path=' + encodeURIComponent(ideCurDir) + _ideQuerySuffix());
     const box = $('#filesList');
     if (!box) return;
     box.innerHTML = '';
     if (!listing || !listing.ok) {
       box.append(node('div', 'page-sub', (listing && listing.error) || 'Ошибка чтения папки'));
       return;
+    }
+    ideRootAbs = listing.root || ideRootAbs;
+    ideParentRoot = listing.parent_root || '';
+    if ($('#filesRootLabel')) {
+      $('#filesRootLabel').textContent = 'папка на ПК: ' + (ideRootAbs || 'work') + (ideLocalRoot ? ' (прямой режим ПК)' : '');
+    }
+    if ($('#filesRootInput') && document.activeElement !== $('#filesRootInput')) {
+      $('#filesRootInput').value = ideCurDir ? (ideRootAbs.replace(/[\\/]+$/, '') + '\\' + ideCurDir.replace(/\//g, '\\')) : ideRootAbs;
+    }
+    if ($('#filesCrumbs')) {
+      const canUp = !!(ideCurDir || ideParentRoot);
+      $('#filesCrumbs').textContent = '📁 ' + (ideCurDir ? ('/' + ideCurDir) : (ideRootAbs || '/')) + (canUp ? '  (клик — вверх ↑)' : '');
     }
     const entries = listing.entries || [];
     if (!entries.length) {
@@ -6864,20 +7237,29 @@ async function refreshIdeFiles(dirPath) {
 }
 
 async function openIdeFile(relPath) {
+  if (ideDirty && ideCurFile && ideCurFile !== relPath) {
+    if (!confirm('В текущем файле есть несохранённые изменения. Открыть другой файл без сохранения?')) return;
+  }
   try {
-    const r = await api('/api/files/read?path=' + encodeURIComponent(relPath));
+    const r = await api('/api/files/read?path=' + encodeURIComponent(relPath) + _ideQuerySuffix());
     if (!r || !r.ok) {
       pushNotice((r && r.error) || 'Не удалось открыть файл', 'warn');
       return;
     }
     ideCurFile = r.path;
     ideCurRev = r.revision;
-    if ($('#filesCurrentPath')) $('#filesCurrentPath').textContent = r.path;
+    _setIdeDirty(false);
+    if ($('#filesCurrentPath')) $('#filesCurrentPath').textContent = r.abs_path || r.path;
     const linesCnt = (r.text || '').split('\n').length;
     if ($('#filesMetaInfo')) $('#filesMetaInfo').textContent = linesCnt + ' стр. · ' + r.size + ' Б';
     const ta = $('#filesEditorArea');
-    if (ta) { ta.disabled = false; ta.value = r.text; }
-    ['#filesSaveBtn', '#filesDeleteBtn', '#filesAskAiBtn', '#filesIndexRagBtn'].forEach((s) => {
+    if (ta) {
+      ta.disabled = false;
+      ta.value = r.text;
+      ta.scrollTop = 0;
+      _updateIdeLineNumbers();
+    }
+    ['#filesSaveBtn', '#filesDeleteBtn', '#filesRenameBtn', '#filesAskAiBtn', '#filesIndexRagBtn'].forEach((s) => {
       if ($(s)) $(s).disabled = false;
     });
     refreshIdeFiles();
@@ -6886,13 +7268,90 @@ async function openIdeFile(relPath) {
   }
 }
 
+if ($('#filesEditorArea')) {
+  const ta = $('#filesEditorArea');
+  ta.addEventListener('input', () => {
+    _setIdeDirty(true);
+    _updateIdeLineNumbers();
+    const linesCnt = (ta.value || '').split('\n').length;
+    if ($('#filesMetaInfo')) $('#filesMetaInfo').textContent = '● изменено · ' + linesCnt + ' стр.';
+  });
+  ta.addEventListener('scroll', () => {
+    const gutter = $('#filesLineNums');
+    if (gutter) gutter.scrollTop = ta.scrollTop;
+  });
+  ta.addEventListener('keydown', (e) => {
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      const start = ta.selectionStart;
+      const end = ta.selectionEnd;
+      const val = ta.value;
+      if (e.shiftKey) {
+        const lineStart = val.lastIndexOf('\n', start - 1) + 1;
+        const prefix = val.slice(lineStart, lineStart + 4);
+        const rm = prefix.startsWith('    ') ? 4 : (prefix.startsWith('  ') ? 2 : (prefix.startsWith('\t') ? 1 : 0));
+        if (rm > 0) {
+          ta.value = val.slice(0, lineStart) + val.slice(lineStart + rm);
+          ta.selectionStart = Math.max(lineStart, start - rm);
+          ta.selectionEnd = Math.max(lineStart, end - rm);
+          ta.dispatchEvent(new Event('input'));
+        }
+      } else {
+        const ins = '    ';
+        ta.value = val.slice(0, start) + ins + val.slice(end);
+        ta.selectionStart = ta.selectionEnd = start + ins.length;
+        ta.dispatchEvent(new Event('input'));
+      }
+    }
+  });
+}
+
 if ($('#filesCrumbs')) {
   $('#filesCrumbs').onclick = () => {
-    if (!ideCurDir) return;
-    const parts = ideCurDir.split('/');
-    parts.pop();
-    refreshIdeFiles(parts.join('/'));
+    if (ideCurDir) {
+      const parts = ideCurDir.split('/');
+      parts.pop();
+      refreshIdeFiles(parts.join('/'));
+    } else if (ideParentRoot) {
+      setIdeCustomRoot(ideParentRoot);
+    }
   };
+}
+if ($('#filesGoRootBtn')) {
+  $('#filesGoRootBtn').onclick = () => {
+    const raw = ($('#filesRootInput') && $('#filesRootInput').value.trim()) || '';
+    if (raw) setIdeCustomRoot(raw);
+  };
+}
+if ($('#filesRootInput')) {
+  $('#filesRootInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      $('#filesGoRootBtn')?.click();
+    }
+  });
+}
+if ($('#filesBrowseRootBtn')) {
+  $('#filesBrowseRootBtn').onclick = async () => {
+    const btn = $('#filesBrowseRootBtn');
+    btn.disabled = true;
+    try {
+      const res = await api('/api/workspace/browse', {});
+      if (res && res.ok && !res.cancelled && res.path) {
+        await setIdeCustomRoot(res.path);
+      }
+    } catch (err) {
+      pushNotice(err.message, 'bad');
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+if ($('#filesResetWsBtn')) {
+  $('#filesResetWsBtn').onclick = () => setIdeCustomRoot('');
+}
+if ($('#filesQuickCBtn')) {
+  $('#filesQuickCBtn').onclick = () => setIdeCustomRoot('C:\\');
 }
 if ($('#filesRefreshBtn')) $('#filesRefreshBtn').onclick = () => refreshIdeFiles();
 if ($('#filesRotateCodeBtn')) {
@@ -6906,13 +7365,19 @@ if ($('#filesSaveBtn')) {
   $('#filesSaveBtn').onclick = async () => {
     if (!ideCurFile || !$('#filesEditorArea')) return;
     const text = $('#filesEditorArea').value;
-    const r = await api('/api/files/save', { path: ideCurFile, text, revision: ideCurRev });
-    if (r && r.ok) {
-      ideCurRev = r.revision;
-      if ($('#filesMetaInfo')) $('#filesMetaInfo').textContent = '✓ сохранено · ' + r.size + ' Б';
-      pushNotice('💾 Файл сохранён: ' + ideCurFile, 'ok');
-    } else {
-      pushNotice((r && r.error) || 'Ошибка сохранения', 'bad');
+    try {
+      const r = await api('/api/files/save', { path: ideCurFile, text, revision: ideCurRev, root: ideLocalRoot || '' });
+      if (r && r.ok) {
+        ideCurRev = r.revision;
+        _setIdeDirty(false);
+        const linesCnt = text.split('\n').length;
+        if ($('#filesMetaInfo')) $('#filesMetaInfo').textContent = '✓ сохранено · ' + linesCnt + ' стр. · ' + r.size + ' Б';
+        pushNotice('💾 Файл сохранён: ' + (r.abs_path || ideCurFile), 'ok');
+      } else {
+        pushNotice((r && r.error) || 'Ошибка сохранения', 'bad');
+      }
+    } catch (err) {
+      pushNotice(err.message, 'bad');
     }
   };
 }
@@ -6921,12 +7386,16 @@ if ($('#filesNewFileBtn')) {
     const name = prompt('Имя нового файла:', 'script.py');
     if (!name || !name.trim()) return;
     const rel = (ideCurDir ? ideCurDir + '/' : '') + name.trim();
-    const r = await api('/api/files/save', { path: rel, text: '', revision: null });
-    if (r && r.ok) {
-      await refreshIdeFiles();
-      openIdeFile(rel);
-    } else {
-      pushNotice((r && r.error) || 'Ошибка создания файла', 'bad');
+    try {
+      const r = await api('/api/files/save', { path: rel, text: '', revision: null, root: ideLocalRoot || '' });
+      if (r && r.ok) {
+        await refreshIdeFiles();
+        openIdeFile(rel);
+      } else {
+        pushNotice((r && r.error) || 'Ошибка создания файла', 'bad');
+      }
+    } catch (err) {
+      pushNotice(err.message, 'bad');
     }
   };
 }
@@ -6935,34 +7404,64 @@ if ($('#filesNewDirBtn')) {
     const name = prompt('Имя новой папки:', 'new_folder');
     if (!name || !name.trim()) return;
     const rel = (ideCurDir ? ideCurDir + '/' : '') + name.trim();
-    const r = await api('/api/files/mkdir', { path: rel });
-    if (r && r.ok) refreshIdeFiles(rel);
-    else pushNotice((r && r.error) || 'Ошибка создания папки', 'bad');
+    try {
+      const r = await api('/api/files/mkdir', { path: rel, root: ideLocalRoot || '' });
+      if (r && r.ok) refreshIdeFiles(rel);
+      else pushNotice((r && r.error) || 'Ошибка создания папки', 'bad');
+    } catch (err) {
+      pushNotice(err.message, 'bad');
+    }
+  };
+}
+if ($('#filesRenameBtn')) {
+  $('#filesRenameBtn').onclick = async () => {
+    if (!ideCurFile) return;
+    const baseName = ideCurFile.split('/').pop();
+    const nextName = prompt('Новое имя файла:', baseName);
+    if (!nextName || !nextName.trim() || nextName.trim() === baseName) return;
+    const parent = ideCurFile.includes('/') ? ideCurFile.slice(0, ideCurFile.lastIndexOf('/') + 1) : '';
+    const newRel = parent + nextName.trim();
+    try {
+      const r = await api('/api/files/rename', { old_path: ideCurFile, new_path: newRel, root: ideLocalRoot || '' });
+      if (r && r.ok) {
+        ideCurFile = r.path;
+        pushNotice('✎ Переименовано в ' + r.path, 'ok');
+        await openIdeFile(r.path);
+      }
+    } catch (err) {
+      pushNotice(err.message, 'bad');
+    }
   };
 }
 if ($('#filesDeleteBtn')) {
   $('#filesDeleteBtn').onclick = async () => {
     if (!ideCurFile || !confirm('Удалить файл ' + ideCurFile + '?')) return;
-    const r = await api('/api/files/delete', { path: ideCurFile });
-    if (r && r.ok) {
-      ideCurFile = '';
-      ideCurRev = null;
-      if ($('#filesEditorArea')) { $('#filesEditorArea').value = ''; $('#filesEditorArea').disabled = true; }
-      if ($('#filesCurrentPath')) $('#filesCurrentPath').textContent = 'Выберите файл слева';
-      ['#filesSaveBtn', '#filesDeleteBtn', '#filesAskAiBtn', '#filesIndexRagBtn'].forEach((s) => { if ($(s)) $(s).disabled = true; });
-      refreshIdeFiles();
-    } else {
-      pushNotice((r && r.error) || 'Ошибка удаления', 'bad');
+    try {
+      const r = await api('/api/files/delete', { path: ideCurFile, root: ideLocalRoot || '' });
+      if (r && r.ok) {
+        ideCurFile = '';
+        ideCurRev = null;
+        _setIdeDirty(false);
+        if ($('#filesEditorArea')) { $('#filesEditorArea').value = ''; $('#filesEditorArea').disabled = true; _updateIdeLineNumbers(); }
+        if ($('#filesCurrentPath')) $('#filesCurrentPath').textContent = 'Выберите файл слева';
+        ['#filesSaveBtn', '#filesDeleteBtn', '#filesRenameBtn', '#filesAskAiBtn', '#filesIndexRagBtn'].forEach((s) => { if ($(s)) $(s).disabled = true; });
+        refreshIdeFiles();
+      } else {
+        pushNotice((r && r.error) || 'Ошибка удаления', 'bad');
+      }
+    } catch (err) {
+      pushNotice(err.message, 'bad');
     }
   };
 }
 if ($('#filesAskAiBtn')) {
   $('#filesAskAiBtn').onclick = () => {
     if (!ideCurFile || !$('#filesEditorArea')) return;
+    const fullLabel = ideRootAbs ? (ideRootAbs.replace(/[\\/]+$/, '') + '\\' + ideCurFile.replace(/\//g, '\\')) : ideCurFile;
     const snippet = $('#filesEditorArea').value.slice(0, 6000);
     setView('chat');
     if ($('#input')) {
-      $('#input').value = 'Разбери и улучши файл `' + ideCurFile + '`:\n```\n' + snippet + '\n```\n';
+      $('#input').value = 'Разбери и улучши файл `' + fullLabel + '`:\n```\n' + snippet + '\n```\n';
       $('#input').focus();
     }
   };
@@ -6979,7 +7478,7 @@ if ($('#filesSearchInput')) {
   $('#filesSearchInput').oninput = async (e) => {
     const q = e.target.value.trim();
     if (!q) { refreshIdeFiles(); return; }
-    const r = await api('/api/files/search?q=' + encodeURIComponent(q));
+    const r = await api('/api/files/search?q=' + encodeURIComponent(q) + _ideQuerySuffix());
     const box = $('#filesList');
     if (!box) return;
     box.innerHTML = '';
@@ -7013,7 +7512,8 @@ const SLASH_COMMANDS = [
   { cmd: '/train', desc: '🧬 Открыть LoRA & Unsloth Studio 3.0', run: () => { $('#input').value = ''; setView('train'); } },
   { cmd: '/files', desc: '📁 Открыть встроенный IDE Редактор', run: () => { $('#input').value = ''; setView('files'); } },
   { cmd: '/cluster', desc: '📡 Открыть Wi-Fi Кластер и RPC', run: () => { $('#input').value = ''; setView('cluster'); } },
-  { cmd: '/clear', desc: '✨ Создать чистую сессию', run: () => { $('#input').value = ''; $('#newChat')?.click(); } },
+  { cmd: '/new', desc: '✨ Создать новый чистый чат', run: () => { $('#input').value = ''; createFreshChat(); } },
+  { cmd: '/clear', desc: '✨ Создать чистую сессию', run: () => { $('#input').value = ''; createFreshChat(); } },
 ];
 
 if ($('#input') && $('#slashMenu')) {
@@ -7505,11 +8005,21 @@ async function openLmsLoadModal(preferredModelKey) {
 /* ---------- Screenshot-1 Post-Run / Post-Goal Summary Bar & Review Diff Modal ---------- */
 const _REVIEW_DOC_SVG = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2h5.5L13 5.5V13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z"/><path d="M9.5 2v3.5H13"/><path d="M6 9h4M8 7v4"/></svg>';
 
+function _ruFilesChangedLabel(n) {
+  const mod10 = n % 10;
+  const mod100 = n % 100;
+  if (mod10 === 1 && mod100 !== 11) return `${n} файл изменён`;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 10 || mod100 >= 20)) return `${n} файла изменено`;
+  return `${n} файлов изменено`;
+}
+
 function renderChangesSummaryBar(changes, goalInfo, steps, rounds) {
-  const filesChanged = Number((changes && changes.files_changed) || 0);
-  const ins = Number((changes && changes.insertions) || 0);
-  const del = Number((changes && changes.deletions) || 0);
-  if (filesChanged <= 0 && !goalInfo) return null;
+  const snapChanges = changes ? JSON.parse(JSON.stringify(changes)) : null;
+  const snapGoal = goalInfo ? JSON.parse(JSON.stringify(goalInfo)) : null;
+  const filesChanged = Number((snapChanges && snapChanges.files_changed) || 0);
+  const ins = Number((snapChanges && snapChanges.insertions) || 0);
+  const del = Number((snapChanges && snapChanges.deletions) || 0);
+  if (filesChanged <= 0 && !snapGoal) return null;
 
   ensureTurn();
   const bar = node('div', 'changes-summary-bar');
@@ -7517,16 +8027,16 @@ function renderChangesSummaryBar(changes, goalInfo, steps, rounds) {
   left.type = 'button';
 
   if (filesChanged > 0) {
-    const fLabel = filesChanged === 1 ? '1 file changed' : `${filesChanged} files changed`;
-    const goalTag = goalInfo ? (goalInfo.achieved ? ' · ✓ цель достигнута' : ' · цель завершена') : '';
+    const fLabel = _ruFilesChangedLabel(filesChanged);
+    const goalTag = snapGoal ? (snapGoal.achieved ? ' · ✓ цель достигнута' : ' · цель завершена') : '';
     left.innerHTML = `<span class="changes-label">${esc(fLabel + goalTag)}</span>`
       + `<span class="changes-plus">+${ins}</span>`
       + `<span class="changes-minus">-${del}</span>`
       + `<span class="changes-chev">›</span>`;
   } else {
-    const pts = (goalInfo && goalInfo.points) || [];
+    const pts = (snapGoal && snapGoal.points) || [];
     const donePts = pts.filter((p) => p.done).length;
-    const statusIcon = goalInfo && goalInfo.achieved ? '✓ Цель достигнута' : 'Итог цели';
+    const statusIcon = snapGoal && snapGoal.achieved ? '✓ Цель достигнута' : 'Итог цели';
     const ptsStr = pts.length ? ` · пунктов ${donePts}/${pts.length}` : '';
     const stStr = steps != null ? ` · шагов ${steps}` : '';
     left.innerHTML = `<span class="changes-label">${esc(statusIcon + ptsStr + stStr)}</span>`
@@ -7535,9 +8045,9 @@ function renderChangesSummaryBar(changes, goalInfo, steps, rounds) {
 
   const revBtn = node('button', 'changes-review-btn');
   revBtn.type = 'button';
-  revBtn.innerHTML = `${_REVIEW_DOC_SVG}<span>Review</span>`;
+  revBtn.innerHTML = `${_REVIEW_DOC_SVG}<span>Изменения</span>`;
 
-  const openFn = () => openReviewModal(changes, goalInfo, steps, rounds);
+  const openFn = () => openReviewModal(snapChanges, snapGoal, steps, rounds);
   left.onclick = openFn;
   revBtn.onclick = openFn;
 
@@ -7546,7 +8056,7 @@ function renderChangesSummaryBar(changes, goalInfo, steps, rounds) {
   return bar;
 }
 
-function openReviewModal(changes, goalInfo, steps, rounds) {
+function openReviewModal(changes, goalInfo, steps, rounds, preferFileKey) {
   const dlg = $('#reviewChangesDialog');
   if (!dlg) return;
   const files = (changes && changes.files) || [];
@@ -7562,11 +8072,12 @@ function openReviewModal(changes, goalInfo, steps, rounds) {
   const diffFname = $('#reviewDiffFname');
   const diffCode = $('#reviewDiffCode');
   const openIdeBtn = $('#reviewOpenInIdeBtn');
+  const copyDiffBtn = $('#reviewCopyDiffBtn');
 
   if (titleEl) {
     titleEl.textContent = goalInfo
       ? (goalInfo.achieved ? '✅ Итог цели и обзор изменений' : '📋 Отчёт по цели и изменения')
-      : '📄 Обзор изменённых файлов (Review)';
+      : '📄 Обзор изменённых файлов';
   }
   if (metaEl) {
     const bits = [];
@@ -7616,27 +8127,51 @@ function openReviewModal(changes, goalInfo, steps, rounds) {
       if (!f) return;
       listEl.querySelectorAll('.review-file-item').forEach((el, i) => el.classList.toggle('active', i === idx));
       if (diffFname) {
-        diffFname.textContent = `${f.rel_path || f.name || f.path} (${_fmtShortBytes(f.size_bytes)})`;
+        const displayPath = f.path || f.rel_path || f.name || '';
+        const szTxt = _fmtShortBytes(f.size_bytes);
+        diffFname.textContent = displayPath + (szTxt ? ` (${szTxt})` : '');
+        diffFname.title = displayPath;
       }
       if (diffCode) {
         diffCode.innerHTML = _renderDiffHtml(f.diff);
+        diffCode.scrollTop = 0;
+      }
+      if (copyDiffBtn) {
+        copyDiffBtn.hidden = !f.diff;
+        copyDiffBtn.onclick = async () => {
+          try {
+            await navigator.clipboard.writeText(f.diff || '');
+            const prev = copyDiffBtn.textContent;
+            copyDiffBtn.textContent = '✓ Скопировано';
+            setTimeout(() => { copyDiffBtn.textContent = prev; }, 1400);
+          } catch (e) {}
+        };
       }
       if (openIdeBtn) {
         openIdeBtn.hidden = f.status === 'deleted';
         openIdeBtn.onclick = () => {
           dlg.close();
           setView('files');
-          if (typeof openIdeFile === 'function' && f.rel_path && !f.rel_path.startsWith('..')) {
-            setTimeout(() => openIdeFile(f.rel_path), 150);
+          if (f.path && typeof openIdeAbsFile === 'function') {
+            setTimeout(() => openIdeAbsFile(f.path), 100);
+          } else if (typeof openIdeFile === 'function' && f.rel_path && !f.rel_path.startsWith('..')) {
+            setTimeout(() => openIdeFile(f.rel_path), 100);
           }
         };
       }
     };
 
+    let initIdx = 0;
+    if (preferFileKey) {
+      const lowKey = String(preferFileKey).toLowerCase();
+      const foundIdx = files.findIndex((f) => String(f.path || f.rel_path || '').toLowerCase() === lowKey);
+      if (foundIdx >= 0) initIdx = foundIdx;
+    }
+
     files.forEach((f, idx) => {
       const st = f.status || 'modified';
       const badge = st === 'added' ? 'A' : (st === 'deleted' ? 'D' : 'M');
-      const btn = node('button', 'review-file-item' + (idx === 0 ? ' active' : ''));
+      const btn = node('button', 'review-file-item' + (idx === initIdx ? ' active' : ''));
       btn.type = 'button';
       btn.title = f.path || f.rel_path || '';
       btn.innerHTML = `<span class="rf-status ${esc(st)}">${badge}</span>`
@@ -7646,7 +8181,7 @@ function openReviewModal(changes, goalInfo, steps, rounds) {
       listEl.appendChild(btn);
     });
 
-    selectFile(0);
+    selectFile(initIdx);
   }
 
   if (!dlg.open) dlg.showModal();
@@ -7707,18 +8242,7 @@ function syncWorkspaceSidebarUi(st) {
 }
 
 async function createNewChatInWorkspace(wsPath) {
-  try {
-    const cleanWs = String(wsPath || '').trim();
-    await api('/api/workspace/select', { path: cleanWs });
-    const res = await api('/api/new', { title: '', workspace: cleanWs });
-    await openSession(res.session);
-    if (currentView !== 'chat') setView('chat');
-    $('#sessionTitle').textContent = 'новая сессия';
-    await refreshState();
-    $('#input')?.focus();
-  } catch (err) {
-    pushNotice(err.message, 'bad');
-  }
+  await createFreshChat(wsPath);
 }
 
 async function applyWorkspaceChoice(wsPath, customName, createDir) {

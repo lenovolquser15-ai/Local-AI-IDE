@@ -95,12 +95,17 @@
       <button id="voiceCallBtn" class="ghost small-btn call-open-btn" type="button" title="Голосовой созвон (XTTS v2)">📞 Созвон</button>
       <button id="themeToggleBtn" class="icon theme-toggle" type="button" title="Переключить тему (Тёмная / Светлая)" aria-label="Переключить тему">☀️</button>
       <button id="headUnloadBtn" class="ghost small-btn" title="Выгрузить модель из памяти LM Studio" hidden>⏏ Выгрузить</button>
+      <button id="quietModePill" class="gpu-pill quiet-pill small-btn" type="button" title="Тихий фоновый режим: медленнее, но ПК не греется (авто-контроль температуры)">
+        <span class="gpu-pill-ico">❄️</span>
+        <span class="gpu-pill-txt" id="quietPillTxt">Тихий</span>
+      </button>
       <button id="gpuThermalPill" class="gpu-pill small-btn" type="button" title="Температура видеокарты" hidden>
         <span class="gpu-pill-ico" id="gpuPillIco">❄️</span>
         <span class="gpu-pill-txt" id="gpuPillTxt">--°C</span>
       </button>
       <span class="stat" id="speed" title="скорость генерации"></span>
       <span class="stat" id="stat"></span>
+      <button id="rightToggleBtn" class="icon" type="button" title="Показать / скрыть правую панель траектории">◨</button>
       <button id="stopBtn" class="danger" disabled>Стоп</button>
     </header>
 
@@ -988,6 +993,14 @@
           </div>
         </div>
 
+        <div class="urlrow ide-root-bar" style="margin-bottom:8px;">
+          <input type="text" id="filesRootInput" class="field grow monospace" placeholder="Путь к любой папке на ПК (например C:\ или C:\Projects)…">
+          <button id="filesGoRootBtn" class="ghost small-btn" type="button" title="Открыть указанную папку">Перейти</button>
+          <button id="filesBrowseRootBtn" class="ghost small-btn" type="button" title="Выбрать любую папку через Проводник Windows">📂 Обзор…</button>
+          <button id="filesResetWsBtn" class="ghost small-btn" type="button" title="Вернуться в папку активного проекта">📁 Проект</button>
+          <button id="filesQuickCBtn" class="ghost small-btn" type="button" title="Открыть диск C:\">💿 C:\</button>
+        </div>
+
         <div class="ide-split">
           <div class="ide-tree-box">
             <div class="urlrow" style="margin-top:0;">
@@ -1006,10 +1019,14 @@
               <span class="page-sub" id="filesMetaInfo"></span>
               <button id="filesAskAiBtn" class="ghost small-btn" type="button" disabled title="Отправить содержимое файла в чат агенту">🤖 В чат</button>
               <button id="filesIndexRagBtn" class="ghost small-btn" type="button" disabled title="Проиндексировать текущий файл в локальную базу знаний RAG">📚 В RAG</button>
+              <button id="filesRenameBtn" class="ghost small-btn" type="button" disabled title="Переименовать открытый файл">✎</button>
               <button id="filesDeleteBtn" class="ghost small-btn danger-text" type="button" disabled title="Удалить открытый файл">🗑️</button>
               <button id="filesSaveBtn" class="primary small-btn" type="button" disabled>💾 Сохранить (Ctrl+S)</button>
             </div>
-            <textarea id="filesEditorArea" class="ide-textarea" spellcheck="false" placeholder="Откройте любой текстовый файл проекта слева или создайте новый (+📄)…" disabled></textarea>
+            <div class="ide-editor-stage">
+              <div id="filesLineNums" class="ide-line-nums" aria-hidden="true">1</div>
+              <textarea id="filesEditorArea" class="ide-textarea" spellcheck="false" placeholder="Откройте любой текстовый файл на ПК слева или создайте новый (+📄)…" disabled></textarea>
+            </div>
           </div>
         </div>
       </div>
@@ -1021,6 +1038,7 @@
       <div class="band goal-band" id="goalBand" hidden>
         <span class="goal-state" id="goalState">цель: не активна</span>
         <span class="goal-text" id="goalText"></span>
+        <button id="goalContinueBtn" class="primary small-btn goal-continue-btn" type="button" hidden title="Продолжить выполнение этой цели и добавить ещё +20 подходов">▶ Продолжить (+20 подходов)</button>
         <div class="goal-checklist" id="goalChecklist" hidden></div>
       </div>
       <div class="input-shell">
@@ -1084,10 +1102,10 @@
         <div class="mm-models" id="mmModels"></div>
         <div class="mm-grid">
           <label class="mm-field"><span>tools</span>
-            <select id="protocol" class="compact" title="Режим вызова инструментов: Авто, Native API или универсальный текстовый режим для любых моделей без tool_use">
-              <option value="auto">авто</option>
-              <option value="native">native</option>
+            <select id="protocol" class="compact" title="Режим вызова инструментов: Авто (сам включает XML/JSON для 2B–3B и моделей без tool_use), Без tool_use (для любых GGUF) или Native">
+              <option value="auto">авто (умный)</option>
               <option value="json">без tool_use</option>
+              <option value="native">native</option>
             </select>
           </label>
           <label class="mm-field"><span>набор</span>
@@ -1472,6 +1490,47 @@
     <div class="thermal-modal-desc" id="thermalModalDesc">
       Датчик работает штатно.
     </div>
+    <div class="quiet-mode-box">
+      <div class="quiet-mode-head">
+        <label class="check-pill quiet-toggle-lbl">
+          <input type="checkbox" id="quietBgModeToggle">
+          <span>❄️ Тихий фоновый режим (ПК не греется)</span>
+        </label>
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+          <span class="quiet-temp-badge" id="quietMaxTempBadge">макс. 68°C</span>
+          <span class="quiet-temp-badge" id="quietMaxLoadBadge">нагр. ≤40%</span>
+        </div>
+      </div>
+      <div class="quiet-mode-sub">
+        Медленный фоновый темп + ограничение нагрузки GPU/CPU. При достижении выбранной температуры работа сама ставится на паузу, пока ПК не остынет на 5°C.
+      </div>
+      <div class="quiet-slider-row">
+        <span class="quiet-slider-lbl">Макс. температура:</span>
+        <input type="range" id="quietMaxTempRange" class="lms-range" min="45" max="85" step="1" value="68">
+      </div>
+      <div class="lms-ctx-chips" id="quietTempPresets">
+        <button type="button" class="ctx-preset-pill" data-qtemp="55">55°C</button>
+        <button type="button" class="ctx-preset-pill" data-qtemp="60">60°C</button>
+        <button type="button" class="ctx-preset-pill" data-qtemp="65">65°C</button>
+        <button type="button" class="ctx-preset-pill active" data-qtemp="68">68°C</button>
+        <button type="button" class="ctx-preset-pill" data-qtemp="72">72°C</button>
+        <button type="button" class="ctx-preset-pill" data-qtemp="78">78°C</button>
+        <button type="button" class="ctx-preset-pill" data-qtemp="82">82°C</button>
+      </div>
+      <div class="quiet-slider-row" style="margin-top:4px;">
+        <span class="quiet-slider-lbl">Макс. нагрузка:</span>
+        <input type="range" id="quietMaxLoadRange" class="lms-range" min="10" max="100" step="5" value="40">
+      </div>
+      <div class="lms-ctx-chips" id="quietLoadPresets">
+        <button type="button" class="ctx-preset-pill" data-qload="20">20%</button>
+        <button type="button" class="ctx-preset-pill" data-qload="30">30%</button>
+        <button type="button" class="ctx-preset-pill active" data-qload="40">40%</button>
+        <button type="button" class="ctx-preset-pill" data-qload="55">55%</button>
+        <button type="button" class="ctx-preset-pill" data-qload="70">70%</button>
+        <button type="button" class="ctx-preset-pill" data-qload="85">85%</button>
+        <button type="button" class="ctx-preset-pill" data-qload="100">100%</button>
+      </div>
+    </div>
     <div class="thermal-modal-actions">
       <button id="gpuDialogUnloadBtn" class="ghost danger-text" type="button">❄️ Выгрузить модель и остудить (3 мин)</button>
     </div>
@@ -1719,7 +1778,8 @@
         <div class="review-diff-head">
           <span class="review-diff-fname" id="reviewDiffFname">Выберите файл</span>
           <span class="grow"></span>
-          <button type="button" id="reviewOpenInIdeBtn" class="ghost small-btn" hidden>📁 Открыть во вкладке «Файлы»</button>
+          <button type="button" id="reviewCopyDiffBtn" class="ghost small-btn" title="Скопировать unified diff этого файла">📋 Копировать дифф</button>
+          <button type="button" id="reviewOpenInIdeBtn" class="ghost small-btn" hidden>📁 Открыть в редакторе</button>
         </div>
         <div class="review-diff-code" id="reviewDiffCode"></div>
       </div>

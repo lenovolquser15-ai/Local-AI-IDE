@@ -172,8 +172,30 @@ def get_cached_thermal(cfg=None):
     return get_thermal_status(cfg=cfg, force=False)
 
 
+def _live_cfg(cfg=None):
+    """Возвращает свежий конфиг, чтобы включение тихого режима и смена макс. температуры
+    действовали мгновенно прямо во время работы цели или генерации."""
+    try:
+        from . import config as config_mod
+        live = config_mod.load()
+        if isinstance(cfg, dict) and cfg:
+            merged = dict(live)
+            # Если caller явно передал тестовые значения (например в unit-тестах), сохраняем их,
+            # но даём приоритет live-конфигу только если cfg не переопределяет quiet_*
+            for k, v in cfg.items():
+                if k not in merged or v != merged.get(k):
+                    merged[k] = v
+            return merged
+        return live
+    except Exception:
+        return cfg if isinstance(cfg, dict) else {}
+
+
+_QUIET_CAP_AT = 0.0
+
+
 def get_thermal_status(cfg=None, force=False):
-    """Calculates full thermal status, status label, throttling state, and cooldown info."""
+    """Calculates full thermal status, status label, throttling state, quiet-bg mode, and cooldown info."""
     cfg = cfg or {}
     sensor = read_gpu_sensors(force=force)
     temp_c = sensor.get("temp_c")
@@ -185,6 +207,18 @@ def get_thermal_status(cfg=None, force=False):
     target_th = int(cfg.get("gpu_target_temp", 70))
     duration_cfg = int(cfg.get("gpu_cooldown_duration", 180))
 
+    quiet_mode = bool(cfg.get("quiet_bg_mode", False))
+    try:
+        quiet_max = max(45, min(90, int(cfg.get("quiet_max_temp", 68) or 68)))
+    except (TypeError, ValueError):
+        quiet_max = 68
+    try:
+        quiet_max_load = max(10, min(100, int(cfg.get("quiet_max_load", 40) or 40)))
+    except (TypeError, ValueError):
+        quiet_max_load = 40
+    quiet_resume = max(40, quiet_max - 5)
+    quiet_pause_needed = False
+
     status = "normal"
     status_label = "Норма"
     throttle_active = False
@@ -192,7 +226,57 @@ def get_thermal_status(cfg=None, force=False):
     cooldown_recommended = False
     message = "Температура видеокарты в норме."
 
-    if not sensor.get("has_gpu") or temp_c is None:
+    if quiet_mode:
+        # Базовая плавная задержка токенов исходя из выбранной пользователем макс. нагрузки (10–100%)
+        load_base_delay = round(max(0.0, (100 - quiet_max_load) / 100.0 * 0.16), 3)
+        gpu_util = sensor.get("utilization_pct")
+        load_excess_delay = 0.0
+        if gpu_util is not None and gpu_util > quiet_max_load:
+            load_excess_delay = round(min(0.22, (gpu_util - quiet_max_load) / 100.0 * 0.25), 3)
+        load_delay = round(min(0.35, load_base_delay + load_excess_delay), 3)
+
+        # Тихий фоновый режим: плавная неспешная работа, ПК не греется, авто-пауза при >= quiet_max
+        if not sensor.get("has_gpu") or temp_c is None:
+            status = "quiet_ok"
+            status_label = "❄️ Тихий фон (≤%d°C · %d%%)" % (quiet_max, quiet_max_load)
+            throttle_active = load_delay > 0
+            throttle_delay = max(0.04, load_delay) if quiet_max_load < 100 else 0.0
+            message = "Тихий фоновый режим активен (лимит нагрузки %d%%, датчик GPU не найден)." % quiet_max_load
+        elif temp_c >= critical_th:
+            status = "critical"
+            status_label = "🔥 Перегрев (%d°C)" % temp_c
+            cooldown_recommended = True
+            quiet_pause_needed = True
+            throttle_active = True
+            throttle_delay = 0.35
+            message = "Критическая температура GPU (%d°C)! Авто-пауза охлаждения до %d°C." % (temp_c, quiet_resume)
+        elif temp_c >= quiet_max:
+            status = "quiet_pause"
+            status_label = "❄️ Охлаждение (%d°C > %d°C)" % (temp_c, quiet_max)
+            quiet_pause_needed = True
+            throttle_active = True
+            throttle_delay = max(0.30, load_delay)
+            message = "Тихий режим: %d°C ≥ лимита %d°C. Пауза до охлаждения ниже %d°C." % (temp_c, quiet_max, quiet_resume)
+        elif temp_c >= (quiet_max - 5):
+            status = "quiet_warm"
+            status_label = "❄️ Тихий (%d°C / %d°C · %d%%)" % (temp_c, quiet_max, quiet_max_load)
+            throttle_active = True
+            throttle_delay = round(min(0.35, max(0.14, load_delay + 0.05)), 3)
+            message = "Тихий режим: %d°C близко к лимиту %d°C (нагрузка ≤%d%%) — снижаю темп." % (temp_c, quiet_max, quiet_max_load)
+        else:
+            status = "quiet_ok"
+            status_label = "❄️ Тихий (%d°C / %d°C · %d%%)" % (temp_c, quiet_max, quiet_max_load)
+            throttle_active = load_delay > 0
+            throttle_delay = load_delay
+            if gpu_util is not None and gpu_util > quiet_max_load:
+                message = "Тихий режим: нагрузка GPU %d%% > лимита %d%% — плавно сбавляю темп (%d°C / %d°C)." % (
+                    gpu_util, quiet_max_load, temp_c, quiet_max
+                )
+            else:
+                message = "Тихий фоновый режим: %d°C (лимит %d°C, нагрузка ≤%d%%). ПК работает тихо и холодно." % (
+                    temp_c, quiet_max, quiet_max_load
+                )
+    elif not sensor.get("has_gpu") or temp_c is None:
         status = "no_sensor"
         status_label = "Датчик не обнаружен"
         message = "Датчик температуры видеокарты не обнаружен или GPU не установлена."
@@ -242,6 +326,11 @@ def get_thermal_status(cfg=None, force=False):
         "throttle_active": throttle_active,
         "throttle_delay": throttle_delay,
         "cooldown_recommended": cooldown_recommended,
+        "quiet_mode": quiet_mode,
+        "quiet_max_temp": quiet_max,
+        "quiet_max_load": quiet_max_load,
+        "quiet_resume_temp": quiet_resume,
+        "quiet_pause_needed": quiet_pause_needed,
         "message": message,
         "cooldown": cooldown_info,
         "thresholds": {
@@ -251,6 +340,9 @@ def get_thermal_status(cfg=None, force=False):
             "critical": critical_th,
             "target": target_th,
             "duration": duration_cfg,
+            "quiet_bg_mode": quiet_mode,
+            "quiet_max_temp": quiet_max,
+            "quiet_max_load": quiet_max_load,
         }
     }
 
@@ -258,12 +350,119 @@ def get_thermal_status(cfg=None, force=False):
 def get_stream_delay(cfg=None):
     """Calculates stream pacing delay in seconds during token generation."""
     try:
-        st = get_thermal_status(cfg)
+        st = get_thermal_status(_live_cfg(cfg))
         if st.get("throttle_active"):
             return float(st.get("throttle_delay", 0.0))
     except Exception:
         pass
     return 0.0
+
+
+def wait_for_quiet_thermal(cfg=None, bridge=None, stop_event=None):
+    """В тихом фоновом режиме следит за выбранной пользователем максимальной температурой:
+    - держит пониженный приоритет/CPU cap для llama-server;
+    - при приближении к порогу делает мягкую паузу 1.5с;
+    - при достижении/превышении порога ставит авто-паузу, пока GPU не остынет на 5°C.
+    Возвращает True если была термопауза, False иначе."""
+    global _QUIET_CAP_AT
+    live = _live_cfg(cfg)
+    if not live.get("quiet_bg_mode"):
+        return False
+
+    q_load = max(10, min(100, int(live.get("quiet_max_load", 40) or 40)))
+    # Раз в 15 секунд мягко подтверждаем выбранный лимит CPU affinity и приоритет для llama-server
+    now = time.monotonic()
+    if now - _QUIET_CAP_AT > 15.0:
+        _QUIET_CAP_AT = now
+        try:
+            from . import lms as lms_mod
+            lms_mod.enforce_cpu_cap(q_load)
+        except Exception:
+            pass
+
+    st = get_thermal_status(live, force=True)
+    temp_c = st.get("temp_c")
+    gpu_util = st.get("utilization_pct")
+    q_max = st.get("quiet_max_temp", 68)
+    q_resume = st.get("quiet_resume_temp", max(40, q_max - 5))
+
+    # Пауза-передышка между шагами, пропорциональная лимиту нагрузки
+    step_rest = max(0.0, (100 - q_load) / 100.0 * 2.5)
+    if gpu_util is not None and gpu_util > q_load:
+        step_rest = min(4.0, step_rest + ((gpu_util - q_load) / 100.0 * 2.0))
+
+    if temp_c is None:
+        if step_rest > 0.1:
+            if stop_event:
+                stop_event.wait(step_rest)
+            else:
+                time.sleep(step_rest)
+        return False
+
+    if temp_c < q_max:
+        pause_s = max(step_rest, 2.0) if temp_c >= (q_max - 5) else step_rest
+        if pause_s > 0.1:
+            if stop_event:
+                stop_event.wait(pause_s)
+            else:
+                time.sleep(pause_s)
+        return False
+
+    # Температура достигла или превысила выбранный пользователем максимум -> авто-пауза охлаждения
+    if bridge is not None:
+        try:
+            bridge.emit({
+                "type": "notice",
+                "text": "❄️ Тихий режим: %d°C ≥ %d°C — пауза охлаждения, жду снижения до %d°C…" % (temp_c, q_max, q_resume),
+                "thermal": st,
+            })
+        except Exception:
+            pass
+
+    waited = 0
+    while True:
+        if stop_event and stop_event.is_set():
+            return True
+        if stop_event:
+            if stop_event.wait(2.0):
+                return True
+        else:
+            time.sleep(2.0)
+        waited += 2
+        live = _live_cfg(cfg)
+        if not live.get("quiet_bg_mode"):
+            if bridge is not None:
+                try:
+                    bridge.emit({"type": "notice", "text": "Тихий режим выключен — продолжаю работу."})
+                except Exception:
+                    pass
+            return True
+        st = get_thermal_status(live, force=True)
+        cur_t = st.get("temp_c")
+        q_max = st.get("quiet_max_temp", 68)
+        q_resume = st.get("quiet_resume_temp", max(40, q_max - 5))
+        if cur_t is None or cur_t <= q_resume:
+            if bridge is not None:
+                try:
+                    bridge.emit({
+                        "type": "notice",
+                        "text": "❄️ Остыло до %s°C (≤ %d°C) — продолжаю работу в тихом режиме." % (
+                            cur_t if cur_t is not None else "?", q_resume
+                        ),
+                        "thermal": st,
+                    })
+                except Exception:
+                    pass
+            return True
+        if waited % 20 == 0 and bridge is not None:
+            try:
+                bridge.emit({
+                    "type": "notice",
+                    "text": "❄️ Охлаждение: сейчас %d°C, жду %d°C (%dс)…" % (cur_t, q_resume, waited),
+                    "thermal": st,
+                })
+            except Exception:
+                pass
 
 
 def unload_model(cfg=None):

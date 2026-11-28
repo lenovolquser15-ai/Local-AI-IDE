@@ -476,6 +476,13 @@ class LLM:
                 except Exception:
                     pass
 
+    @staticmethod
+    def is_compact_model(model_name):
+        """Определяет сверхкомпактные модели (0.5B–3.8B), которые теряются от 30+ OpenAI JSON-схем
+        и гораздо точнее работают через лаконичный текстовый/XML протокол."""
+        low = str(model_name or "").lower()
+        return bool(re.search(r"(?:^|[-_.\s])(0\.[568]|1(?:\.[2578])?|2(?:\.[057])?|3(?:\.[0258])?)b(?:[-_.\s]|$)", low))
+
     def probe_protocol(self, tools, model=None):
         """Try native function calling once; fall back to the text JSON protocol."""
         if model:
@@ -484,6 +491,11 @@ class LLM:
             self._ensure_model()
         except LLMError:
             pass
+        # Компактные модели <= 3.8B (например Qwen3-VL-2B, Llama-3.2-3B) на длинных native JSON-схемах
+        # часто перестают вызывать инструменты и просто пишут код в чат — для них сразу включаем
+        # наш универсальный текстовый/XML протокол (при этом они могут писать и <tool_call>, и XML, и JSON!).
+        if self.model and self.is_compact_model(self.model):
+            return "json"
         # Fast-path: if LM Studio metadata explicitly marks model as NOT trained for tool use,
         # skip the slow network probe and use our universal text/JSON protocol immediately.
         if (self.cfg or {}).get("provider") == "lmstudio" and self.model:
@@ -494,6 +506,8 @@ class LLM:
                     if any(lms_mod._match_alias(item.get(k), self.model)
                            for k in ("modelKey", "path", "identifier", "displayName", "indexedModelIdentifier")):
                         if item.get("trainedForToolUse") is False:
+                            return "json"
+                        if self.is_compact_model(item.get("paramsString") or ""):
                             return "json"
                         break
             except Exception:
@@ -820,16 +834,106 @@ _REACT_RE = re.compile(
 )
 
 
+_DIRECT_XML_TOOL_RE = re.compile(
+    r"<([a-zA-Z_][a-zA-Z0-9_]*)\s*>(.*?)</\1\s*>",
+    re.S,
+)
+_DIRECT_XML_PARAM_RE = re.compile(
+    r"<([a-zA-Z_][a-zA-Z0-9_]*)\s*>(.*?)</\1\s*>",
+    re.S,
+)
+_PY_CALL_LINE_RE = re.compile(
+    r"(?:^|\n|```(?:python|tool_call|tool)?\s*)([a-zA-Z_][a-zA-Z0-9_]*)\s*\((.*?)\)\s*(?:```|$|\n)",
+    re.S,
+)
+_POS_PRIMARY_PARAM = {
+    "read_file": ["path", "offset", "limit"],
+    "write_file": ["path", "content", "mode"],
+    "edit_file": ["path", "find", "replace", "all"],
+    "make_dir": ["path"],
+    "move_file": ["src", "dst"],
+    "copy_file": ["src", "dst"],
+    "delete_file": ["path", "recursive"],
+    "shell": ["cmd", "cwd"],
+    "powershell": ["cmd", "cwd"],
+    "list_dir": ["path"],
+    "glob": ["pattern", "path"],
+    "grep": ["pattern", "path"],
+    "python": ["code"],
+    "web_search": ["query"],
+    "web_fetch": ["url"],
+}
+
+
+def _parse_inner_tool_block(inner):
+    """Разбирает внутренность <tool_call>...</tool_call>, включая формат Qwen `tool_name\n{...}`."""
+    s = (inner or "").strip()
+    if not s:
+        return []
+    parsed = _repair_json_candidate(s)
+    if parsed is None:
+        # Формат: `write_file\n{"path": "a.py", ...}` или `write_file({"path": ...})`
+        m_head = re.match(r"^([a-zA-Z_][a-zA-Z0-9_.\-]*)\s*[\n:(]\s*(\{.*\})\s*\)?$", s, re.S)
+        if m_head:
+            arg_obj = _repair_json_candidate(m_head.group(2)) or _balanced_object(m_head.group(2)) or {}
+            return [{"name": m_head.group(1).strip(), "arguments": arg_obj}]
+        sub = _balanced_object(s)
+        parsed = sub
+    if isinstance(parsed, list):
+        return parsed
+    if isinstance(parsed, dict):
+        return [parsed]
+    return []
+
+
+def _try_parse_py_call(name, args_src, index=0):
+    """Безопасно разбирает вызов вида `write_file(path='a.py', content='...')` или `read_file('a.py')`."""
+    import ast
+    from . import tools as tools_mod
+    expr_src = "%s(%s)" % (name, args_src)
+    try:
+        tree = ast.parse(expr_src, mode="eval")
+    except SyntaxError:
+        return None
+    call_node = tree.body
+    if not isinstance(call_node, ast.Call):
+        return None
+    canon = tools_mod.TOOL_NAME_ALIASES.get(name.lower(), name)
+    pos_names = _POS_PRIMARY_PARAM.get(canon, [])
+    out_args = {}
+    for idx, node in enumerate(call_node.args):
+        try:
+            val = ast.literal_eval(node)
+        except Exception:
+            return None
+        if idx == 0 and isinstance(val, dict) and not call_node.keywords:
+            out_args = val
+            break
+        if idx < len(pos_names):
+            out_args[pos_names[idx]] = val
+        else:
+            return None
+    for kw in call_node.keywords:
+        if not kw.arg:
+            return None
+        try:
+            out_args[kw.arg] = ast.literal_eval(kw.value)
+        except Exception:
+            return None
+    return _coerce_call_item({"name": name, "arguments": out_args}, index)
+
+
 def parse_json_protocol(text, known_tools=None, strict_for_native=False):
-    """Универсальный парсер вызовов инструментов без native tool_use.
-    Поддерживает чистый JSON, markdown ```json```, <tool_call>, Qwen/Hermes, DeepSeek,
-    Mistral [TOOL_CALLS], Llama <function=...>, Claude <invoke>, ReAct Action/Action Input
-    и мягкую починку синтаксиса для локальных GGUF-моделей."""
+    """Универсальный парсер вызовов инструментов без native tool_use (и резервный перехватчик для native).
+    Поддерживает чистый JSON, markdown ```json```, <tool_call> (в т.ч. незакрытый и Qwen name+json),
+    Cline/Qwen-Coder XML (<write_file><path>...</path><content>...</content></write_file>),
+    DeepSeek, Mistral [TOOL_CALLS], Llama <function=...>, Claude <invoke>, ReAct Action/Action Input,
+    Python-вызовы write_file(...) и мягкую починку синтаксиса для слабых 2B+ GGUF-моделей."""
     raw_text = text or ""
     clean = strip_reasoning(raw_text)
-    # Если модель открыла <think>, забыла закрыть </think>, но в конце явно написала <tool_call>:
-    if not clean and ("<tool_call>" in raw_text or "<function=" in raw_text or '"tool"' in raw_text):
-        for marker in ("<tool_call>", "<Seed:tool_call>", "<function=", "[TOOL_CALLS]"):
+    # Если модель открыла <think>, забыла закрыть </think>, но в конце явно написала инструмент:
+    if not clean and any(tok in raw_text for tok in ("<tool_call>", "<function=", '"tool"', "<write_file>", "<edit_file>", "<read_file>", "<shell>")):
+        for marker in ("<tool_call>", "<Seed:tool_call>", "<function=", "[TOOL_CALLS]", "<write_file>", "<edit_file>", "<read_file>", "<shell>"):
             pos = raw_text.find(marker)
             if pos != -1:
                 clean = raw_text[pos:].strip()
@@ -840,11 +944,12 @@ def parse_json_protocol(text, known_tools=None, strict_for_native=False):
     spans_to_strip = []
 
     def _accept_name(cname):
+        if not cname or cname.lower() in ("think", "thinking", "reasoning", "code", "pre", "div", "span", "p", "html", "body"):
+            return False
         if not allowed:
             return True
         if cname in allowed:
             return True
-        # Разрешаем также стандартные алиасы инструментов (bash -> shell, fs_read -> read_file и т.д.)
         from . import tools as tools_mod
         canon = tools_mod.TOOL_NAME_ALIASES.get(cname.lower())
         return bool(canon and canon in allowed)
@@ -852,16 +957,24 @@ def parse_json_protocol(text, known_tools=None, strict_for_native=False):
     # 1. Явные XML / специальные теги (<tool_call>, DeepSeek, <function=...>, <invoke ...>)
     for m in _XML_TOOL_BLOCK_RE.finditer(clean):
         spans_to_strip.append(m.span())
-        inner = m.group(1).strip()
-        parsed_inner = _repair_json_candidate(inner)
-        if parsed_inner is None:
-            sub = _balanced_object(inner)
-            parsed_inner = sub
-        items = parsed_inner if isinstance(parsed_inner, list) else ([parsed_inner] if isinstance(parsed_inner, dict) else [])
-        for it in items:
+        for it in _parse_inner_tool_block(m.group(1)):
             c = _coerce_call_item(it, len(calls))
             if c and _accept_name(c["function"]["name"]):
                 calls.append(c)
+
+    # Незакрытый <tool_call> в самом конце ответа (частый случай на 2B моделях!)
+    if not calls and ("<tool_call>" in clean or "<Seed:tool_call>" in clean or "<|tool_call_start|>" in clean):
+        for open_tok in ("<tool_call>", "<Seed:tool_call>", "<|tool_call_start|>"):
+            opos = clean.rfind(open_tok)
+            if opos != -1:
+                tail_inner = clean[opos + len(open_tok):].strip()
+                for it in _parse_inner_tool_block(tail_inner):
+                    c = _coerce_call_item(it, len(calls))
+                    if c and _accept_name(c["function"]["name"]):
+                        calls.append(c)
+                if calls:
+                    spans_to_strip.append((opos, len(clean)))
+                    break
 
     for m in _DEEPSEEK_TOOL_RE.finditer(clean):
         spans_to_strip.append(m.span())
@@ -893,11 +1006,44 @@ def parse_json_protocol(text, known_tools=None, strict_for_native=False):
         if c and _accept_name(c["function"]["name"]):
             calls.append(c)
 
+    # 1b. Прямой XML по имени инструмента (<write_file><path>a.py</path><content>...</content></write_file>)
+    # Идеально для 2B моделей: не требует экранирования кавычек и переносов строк в коде!
+    if not calls:
+        for m in _DIRECT_XML_TOOL_RE.finditer(clean):
+            tname = m.group(1).strip()
+            if not _accept_name(tname):
+                continue
+            inner_xml = m.group(2)
+            params = {}
+            for pm in _DIRECT_XML_PARAM_RE.finditer(inner_xml):
+                pkey = pm.group(1).strip()
+                pval = pm.group(2)
+                if pval.startswith("\n"):
+                    pval = pval[1:]
+                if pval.endswith("\n"):
+                    pval = pval[:-1]
+                if pkey in ("all", "done", "achieved", "background") and pval.strip().lower() in ("true", "false"):
+                    params[pkey] = pval.strip().lower() == "true"
+                elif pkey in ("offset", "limit", "index", "timeout", "count") and pval.strip().isdigit():
+                    params[pkey] = int(pval.strip())
+                else:
+                    params[pkey] = pval
+            if not params:
+                # Может внутри <write_file>{"path": ...}</write_file> лежал JSON
+                j_inner = _repair_json_candidate(inner_xml.strip()) or _balanced_object(inner_xml)
+                if isinstance(j_inner, dict):
+                    params = j_inner
+            if params:
+                c = _coerce_call_item({"name": tname, "arguments": params}, len(calls))
+                if c and _accept_name(c["function"]["name"]):
+                    spans_to_strip.append(m.span())
+                    calls.append(c)
+
     if calls:
         note = clean
         for s, e in sorted(spans_to_strip, reverse=True):
             note = note[:s] + " " + note[e:]
-        note = re.sub(r"```(?:xml|json|tool_call|tool)?\s*```", "", note).strip()
+        note = re.sub(r"```(?:xml|json|tool_call|tool|python)?\s*```", "", note).strip()
         return {"kind": "tools", "content": note, "calls": calls}
 
     # 2. Mistral [TOOL_CALLS] [...]
@@ -914,14 +1060,23 @@ def parse_json_protocol(text, known_tools=None, strict_for_native=False):
         if calls:
             return {"kind": "tools", "content": clean[:pos].strip(), "calls": calls}
 
-    # 3. В native-режиме перехватываем неразмеченный JSON только если он явно содержит вызов известного инструмента
+    # 3. ReAct формат: Action: <tool> / Action Input: {...} (работает и в native fallback!)
+    rm = _REACT_RE.search(clean)
+    if rm:
+        tname = rm.group(1).strip()
+        targs = _repair_json_candidate(rm.group(2)) or _balanced_object(rm.group(2)) or {}
+        c = _coerce_call_item({"name": tname, "arguments": targs}, 0)
+        if c and _accept_name(c["function"]["name"]):
+            prefix = clean[:rm.start()].strip()
+            prefix = re.sub(r"^\s*Thought\s*:\s*", "", prefix, flags=re.I).strip()
+            return {"kind": "tools", "content": prefix, "calls": [c]}
+
+    # 4. В native-режиме перехватываем JSON вызова известного инструмента В ЛЮБОМ МЕСТЕ ответа (даже после слов!)
     if strict_for_native:
         fenced_tc = re.search(r"```(?:tool_call|tool|json)\s*(\{.*?\}|\[.*?\])\s*```", clean, re.S)
-        cand_text = fenced_tc.group(1) if fenced_tc else (clean if clean.lstrip().startswith("{") else "")
-        if not cand_text:
-            return {"kind": "final", "content": clean, "calls": []}
-        structs = _all_balanced_structures(cand_text, limit=4, allow_arrays=True)
-        for obj, _s, _e in structs:
+        structs = _all_balanced_structures(fenced_tc.group(1) if fenced_tc else clean, limit=4, allow_arrays=True)
+        used_spans = []
+        for obj, s_p, e_p in structs:
             items = obj if isinstance(obj, list) else ([obj] if isinstance(obj, dict) else [])
             for it in items:
                 if not isinstance(it, dict):
@@ -933,21 +1088,13 @@ def parse_json_protocol(text, known_tools=None, strict_for_native=False):
                 c = _coerce_call_item(it, len(calls))
                 if c and _accept_name(c["function"]["name"]):
                     calls.append(c)
+                    used_spans.append((fenced_tc.start(), fenced_tc.end()) if fenced_tc else (s_p, e_p))
         if calls:
-            note = clean[:fenced_tc.start()].strip() if fenced_tc else ""
-            return {"kind": "tools", "content": note, "calls": calls}
+            rem = clean
+            for s, e in sorted(set(used_spans), reverse=True):
+                rem = rem[:s] + " " + rem[e:]
+            return {"kind": "tools", "content": rem.strip(), "calls": calls}
         return {"kind": "final", "content": clean, "calls": []}
-
-    # 4. ReAct формат: Action: <tool> / Action Input: {...}
-    rm = _REACT_RE.search(clean)
-    if rm:
-        tname = rm.group(1).strip()
-        targs = _repair_json_candidate(rm.group(2)) or _balanced_object(rm.group(2)) or {}
-        c = _coerce_call_item({"name": tname, "arguments": targs}, 0)
-        if c and _accept_name(c["function"]["name"]):
-            prefix = clean[:rm.start()].strip()
-            prefix = re.sub(r"^\s*Thought\s*:\s*", "", prefix, flags=re.I).strip()
-            return {"kind": "tools", "content": prefix, "calls": [c]}
 
     # 5. Fenced code blocks ```json / ```tool_call ИЛИ JSON-объекты/массивы прямо в тексте
     fenced_blocks = list(re.finditer(r"```(?:json|tool_call|tool)?\s*(\{.*?\}|\[.*?\])\s*```", clean, re.S))
@@ -965,6 +1112,20 @@ def parse_json_protocol(text, known_tools=None, strict_for_native=False):
         structs = _all_balanced_structures(clean, limit=6, allow_arrays=True)
 
     if not structs:
+        # 6. Резервный разбор Python-вызовов вида `write_file(path="a.py", content="...")` или `read_file("a.py")`
+        for pm in _PY_CALL_LINE_RE.finditer(clean):
+            fn_name = pm.group(1).strip()
+            if not _accept_name(fn_name):
+                continue
+            py_c = _try_parse_py_call(fn_name, pm.group(2), len(calls))
+            if py_c and _accept_name(py_c["function"]["name"]):
+                calls.append(py_c)
+                spans_to_strip.append(pm.span())
+        if calls:
+            rem = clean
+            for s, e in sorted(spans_to_strip, reverse=True):
+                rem = rem[:s] + " " + rem[e:]
+            return {"kind": "tools", "content": rem.strip(), "calls": calls}
         return {"kind": "final", "content": clean, "calls": []}
 
     notes = []

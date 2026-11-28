@@ -241,8 +241,33 @@ def find_llama_tool(tool_name):
     return shutil.which(fname) or shutil.which(tool_name)
 
 
+def _find_base_python():
+    """Find a real Python 3.x interpreter (works even when LocalHarness runs as frozen .exe or Python isn't in PATH)."""
+    if not getattr(sys, "frozen", False) and os.path.isfile(sys.executable):
+        return sys.executable
+    for name in ("python", "python3"):
+        found = shutil.which(name)
+        if found and "WindowsApps" not in found:
+            return found
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        roots = [
+            os.path.join(local_app, "Programs", "Python") if local_app else "",
+            "C:\\",
+        ]
+        # Prefer Python 3.12 / 3.11 / 3.10 for PyTorch + Unsloth compatibility
+        for ver in ("Python312", "Python311", "Python310", "Python313"):
+            for root in roots:
+                if not root:
+                    continue
+                cand = os.path.join(root, ver, "python.exe")
+                if os.path.isfile(cand):
+                    return cand
+    return shutil.which("python") or "python"
+
+
 def detect_cuda_wheel_index():
-    """Detect optimal PyTorch index URL (cu128 / cu124 / cu121 / cu118 / rocm / cpu) like Project_V1.0.py."""
+    """Detect optimal PyTorch index URL (cu128 / cu126 / cu124 / cu121 / cu118 / rocm / cpu) like Project_V1.0.py."""
     if os.name == "nt":
         hip = shutil.which("hipInfo.exe")
         if hip:
@@ -256,12 +281,16 @@ def detect_cuda_wheel_index():
     if smi:
         try:
             r = subprocess.run([smi], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, creationflags=NO_WINDOW)
-            m = re.search(r"CUDA\s*Version:\s*([0-9]+\.[0-9]+)", r.stdout or "")
+            out = r.stdout or ""
+            # Newer NVIDIA drivers (e.g. 617+ on RTX 50-series) print "CUDA UMD Version: 13.4" instead of "CUDA Version: 12.8"
+            m = re.search(r"CUDA(?:\s+\w+)*\s*Version:\s*([0-9]+\.[0-9]+)", out, re.IGNORECASE)
             if m:
                 cver = m.group(1)
                 major_minor = tuple(int(x) for x in cver.split(".")[:2])
                 if major_minor >= (12, 8):
                     idx = "cu128"
+                elif major_minor >= (12, 6):
+                    idx = "cu126"
                 elif major_minor >= (12, 4):
                     idx = "cu124"
                 elif major_minor >= (12, 1):
@@ -269,6 +298,8 @@ def detect_cuda_wheel_index():
                 else:
                     idx = "cu118"
                 return {"vendor": "nvidia", "cuda_version": cver, "index": idx, "url": f"https://download.pytorch.org/whl/{idx}"}
+            if r.returncode == 0 and "NVIDIA" in out.upper():
+                return {"vendor": "nvidia", "cuda_version": "12.8+", "index": "cu128", "url": "https://download.pytorch.org/whl/cu128"}
         except Exception:
             pass
     return {"vendor": "cpu", "cuda_version": None, "index": "cpu", "url": "https://download.pytorch.org/whl/cpu"}
@@ -1845,7 +1876,7 @@ def install_unsloth_env():
     with _LOCK:
         if _ACTIVE_JOB["status"] == "running":
             return {"ok": False, "error": "Уже выполняется задача: %s" % _ACTIVE_JOB["kind"]}
-        base_py = sys.executable if (not getattr(sys, "frozen", False) and os.path.isfile(sys.executable)) else (shutil.which("python") or "python")
+        base_py = _find_base_python()
         vdir = venv_dir()
         vpy = os.path.join(vdir, "Scripts", "python.exe") if os.name == "nt" else os.path.join(vdir, "bin", "python")
         accel = detect_cuda_wheel_index()
@@ -1859,11 +1890,22 @@ def install_unsloth_env():
             "if not os.path.isfile(vpy): subprocess.check_call([sys.executable, '-m', 'venv', vdir])\n"
             "print('[Installer] Обновление pip...', flush=True)\n"
             "subprocess.check_call([vpy, '-m', 'pip', 'install', '--upgrade', 'pip'])\n"
+            "if vendor != 'cpu':\n"
+            "    # Удаляем старую CPU-сборку PyTorch, иначе pip не заменит 2.14+cpu на более раннюю cu128\n"
+            "    chk = subprocess.run([vpy, '-c', 'import torch; print(torch.__version__, torch.cuda.is_available())'], capture_output=True, text=True)\n"
+            "    if chk.returncode == 0 and ('+cpu' in chk.stdout or 'False' in chk.stdout):\n"
+            "        print('[Installer] Обнаружен CPU PyTorch — удаляю перед установкой GPU-сборки...', flush=True)\n"
+            "        subprocess.call([vpy, '-m', 'pip', 'uninstall', '-y', 'torch', 'torchvision', 'torchaudio'])\n"
             "print(f'[Installer] Установка PyTorch ({vendor}: {idx_url})...', flush=True)\n"
-            "rc = subprocess.call([vpy, '-m', 'pip', 'install', 'torch', 'torchvision', 'torchaudio', '--index-url', idx_url])\n"
-            "if rc != 0:\n"
-            "    print('[Installer] Основной индекс не встал, пробуем стабильный cu124...', flush=True)\n"
-            "    rc = subprocess.call([vpy, '-m', 'pip', 'install', 'torch', 'torchvision', 'torchaudio', '--index-url', 'https://download.pytorch.org/whl/cu124'])\n"
+            "rc = subprocess.call([vpy, '-m', 'pip', 'install', '--upgrade', '--force-reinstall', 'torch', 'torchvision', 'torchaudio', '--index-url', idx_url])\n"
+            "if rc != 0 and vendor == 'nvidia':\n"
+            "    for fb in ('https://download.pytorch.org/whl/cu128', 'https://download.pytorch.org/whl/cu126', 'https://download.pytorch.org/whl/cu124'):\n"
+            "        if fb == idx_url:\n"
+            "            continue\n"
+            "        print(f'[Installer] Пробуем резервный индекс {fb}...', flush=True)\n"
+            "        rc = subprocess.call([vpy, '-m', 'pip', 'install', '--upgrade', '--force-reinstall', 'torch', 'torchvision', 'torchaudio', '--index-url', fb])\n"
+            "        if rc == 0:\n"
+            "            break\n"
             "if rc != 0:\n"
             "    print('[Installer] Откат на CPU-сборку PyTorch...', flush=True)\n"
             "    subprocess.check_call([vpy, '-m', 'pip', 'install', 'torch', 'torchvision', 'torchaudio'])\n"
@@ -1871,7 +1913,11 @@ def install_unsloth_env():
             "subprocess.check_call([vpy, '-m', 'pip', 'install', 'transformers>=4.56,<6', 'peft>=0.14,<1', 'trl', 'datasets', 'accelerate', 'huggingface_hub', 'safetensors', 'sentencepiece', 'protobuf', 'gguf'])\n"
             "if vendor == 'nvidia':\n"
             "    print('[Installer] Установка Unsloth + bitsandbytes для NVIDIA CUDA...', flush=True)\n"
-            "    subprocess.call([vpy, '-m', 'pip', 'install', 'bitsandbytes', 'unsloth'])\n"
+            "    rc_u = subprocess.call([vpy, '-m', 'pip', 'install', '--upgrade', 'bitsandbytes', 'unsloth'])\n"
+            "    if rc_u != 0:\n"
+            "        print('[Installer] ⚠️ Не удалось установить unsloth с зависимостями, пробуем --no-deps...', flush=True)\n"
+            "        subprocess.call([vpy, '-m', 'pip', 'install', 'bitsandbytes'])\n"
+            "        subprocess.call([vpy, '-m', 'pip', 'install', '--no-deps', 'unsloth', 'unsloth_zoo'])\n"
             "print('[LocalHarness-Unsloth] INSTALL_COMPLETE', flush=True)\n"
         )
         job_id = "install-" + uuid.uuid4().hex[:6]

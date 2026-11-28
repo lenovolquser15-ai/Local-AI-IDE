@@ -35,8 +35,31 @@ def _askpass_path():
 
 
 def child_env():
-    """Окружение для дочерних процессов: ssh никогда не спрашивает пароль интерактивно."""
+    """Окружение для дочерних процессов: ssh без пароля + автоподстановка Python/Scripts/Node в PATH."""
     env = dict(os.environ)
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    env.setdefault("PYTHONUTF8", "1")
+    extra_dirs = []
+    try:
+        py_bin = python_interp()
+        if py_bin and os.path.isfile(py_bin):
+            py_dir = os.path.dirname(os.path.abspath(py_bin))
+            extra_dirs.append(py_dir)
+            scripts_dir = os.path.join(py_dir, "Scripts")
+            if os.path.isdir(scripts_dir):
+                extra_dirs.append(scripts_dir)
+    except Exception:
+        pass
+    if os.name == "nt":
+        for cand_dir in (r"C:\nodejs-portable", r"C:\Program Files\nodejs", r"C:\Program Files\Git\cmd"):
+            if os.path.isdir(cand_dir):
+                extra_dirs.append(cand_dir)
+    if extra_dirs:
+        cur_path = env.get("PATH") or env.get("Path") or ""
+        cur_norm = {os.path.normcase(p.strip()) for p in cur_path.split(os.pathsep) if p.strip()}
+        to_prepend = [d for d in extra_dirs if os.path.normcase(d) not in cur_norm]
+        if to_prepend:
+            env["PATH"] = os.pathsep.join(to_prepend + ([cur_path] if cur_path else []))
     askpass = _askpass_path()
     if askpass:
         env["SSH_ASKPASS"] = askpass
@@ -225,23 +248,58 @@ TOOL_NAME_ALIASES = {
     "run_command": "shell",
     "execute_command": "shell",
     "exec_command": "shell",
+    "run": "shell",
+    "exec": "shell",
+    "cmd_exec": "shell",
     "pwsh": "powershell",
+    "powershell_command": "powershell",
     "fs_read": "read_file",
     "view_file": "read_file",
     "open_file": "read_file",
+    "read": "read_file",
     "cat": "read_file",
     "fs_write": "write_file",
     "create_file": "write_file",
     "save_file": "write_file",
+    "overwrite_file": "write_file",
+    "write": "write_file",
     "fs_edit": "edit_file",
     "replace_in_file": "edit_file",
     "str_replace": "edit_file",
     "patch_file": "edit_file",
+    "modify_file": "edit_file",
+    "update_file": "edit_file",
+    "apply_diff": "edit_file",
+    "edit": "edit_file",
+    "patch_lines": "edit_file",
+    "replace_lines": "edit_file",
+    "mkdir": "make_dir",
+    "create_dir": "make_dir",
+    "create_directory": "make_dir",
+    "create_folder": "make_dir",
+    "make_directory": "make_dir",
+    "md": "make_dir",
+    "mv": "move_file",
+    "move": "move_file",
+    "move_path": "move_file",
+    "rename": "move_file",
+    "rename_file": "move_file",
+    "cp": "copy_file",
+    "copy": "copy_file",
+    "copy_path": "copy_file",
+    "rm": "delete_file",
+    "del": "delete_file",
+    "remove_file": "delete_file",
+    "delete_path": "delete_file",
+    "unlink": "delete_file",
     "ls": "list_dir",
     "dir": "list_dir",
     "list_files": "list_dir",
+    "list_directory": "list_dir",
     "fs_list": "list_dir",
+    "find_files": "glob",
     "search_files": "grep",
+    "search_code": "grep",
     "ripgrep": "grep",
     "rg": "grep",
     "find_in_files": "grep",
@@ -258,14 +316,26 @@ TOOL_NAME_ALIASES = {
 PARAM_ALIASES = {
     "shell": {"command": "cmd", "script": "cmd", "code": "cmd", "input": "cmd", "workdir": "cwd"},
     "powershell": {"command": "cmd", "script": "cmd", "code": "cmd", "input": "cmd", "workdir": "cwd"},
-    "read_file": {"file": "path", "file_path": "path", "filepath": "path", "filename": "path", "start_line": "offset", "max_lines": "limit"},
-    "write_file": {"file": "path", "file_path": "path", "filepath": "path", "filename": "path", "text": "content", "data": "content", "body": "content", "contents": "content"},
-    "edit_file": {
-        "file": "path", "file_path": "path", "filepath": "path", "filename": "path",
-        "old_str": "find", "old_string": "find", "old_text": "find", "old": "find", "search": "find", "target": "find",
-        "new_str": "replace", "new_string": "replace", "new_text": "replace", "new": "replace", "replacement": "replace",
-        "replace_all": "all",
+    "read_file": {
+        "file": "path", "file_path": "path", "filepath": "path", "filename": "path", "target_file": "path",
+        "start_line": "offset", "line_start": "offset", "max_lines": "limit", "num_lines": "limit",
     },
+    "write_file": {
+        "file": "path", "file_path": "path", "filepath": "path", "filename": "path", "target_file": "path",
+        "text": "content", "data": "content", "body": "content", "contents": "content", "code": "content", "new_content": "content",
+    },
+    "edit_file": {
+        "file": "path", "file_path": "path", "filepath": "path", "filename": "path", "target_file": "path",
+        "old_str": "find", "old_string": "find", "old_text": "find", "old": "find", "search": "find", "target": "find", "original": "find", "before": "find",
+        "new_str": "replace", "new_string": "replace", "new_text": "replace", "new": "replace", "replacement": "replace", "updated": "replace", "after": "replace",
+        "replace_all": "all", "line_start": "start_line", "from_line": "start_line", "line_end": "end_line", "to_line": "end_line",
+    },
+    "make_dir": {"dir": "path", "directory": "path", "folder": "path", "dir_path": "path", "target": "path", "name": "path"},
+    "move_file": {"source": "src", "from": "src", "from_path": "src", "old_path": "src", "path": "src",
+                  "dest": "dst", "destination": "dst", "to": "dst", "to_path": "dst", "new_path": "dst", "target": "dst"},
+    "copy_file": {"source": "src", "from": "src", "from_path": "src", "path": "src",
+                  "dest": "dst", "destination": "dst", "to": "dst", "to_path": "dst", "target": "dst"},
+    "delete_file": {"file": "path", "file_path": "path", "target": "path", "dir": "path", "folder": "path"},
     "list_dir": {"dir": "path", "directory": "path", "folder": "path", "file_path": "path"},
     "glob": {"dir": "path", "directory": "path", "glob": "pattern", "mask": "pattern"},
     "grep": {"regex": "pattern", "query": "pattern", "search": "pattern", "dir": "path", "directory": "path", "file_path": "path"},
@@ -307,19 +377,48 @@ def normalize_tool_call(name, args, known_Plugin_or_Mcp=None):
     return canon_name, norm_args
 
 
+def _default_work_dir():
+    return os.path.join(os.path.dirname(os.path.abspath(DATA_DIR)), "work")
+
+
+_SPECIAL_FOLDER_PREFIXES = (
+    ("рабочий стол", "Desktop"),
+    ("desktop", "Desktop"),
+    ("загрузки", "Downloads"),
+    ("downloads", "Downloads"),
+    ("документы", "Documents"),
+    ("documents", "Documents"),
+)
+
+
 def resolve_path(path, base=None):
+    fallback = base or _default_work_dir()
     if not path:
-        return os.path.abspath(base or DATA_DIR)
-    path = os.path.expanduser(path.strip().strip('"').strip("'"))
-    if os.path.isabs(path):
-        return os.path.normpath(path)
-    return os.path.normpath(os.path.join(base or DATA_DIR, path))
+        return os.path.abspath(fallback)
+    raw = os.path.expandvars(os.path.expanduser(str(path).strip().strip('"').strip("'")))
+    # Исправляем типичную ошибку моделей на Windows: `C:my folder` -> `C:\my folder`
+    if os.name == "nt" and re.match(r"^[A-Za-z]:(?![\\/])", raw):
+        raw = raw[:2] + "\\" + raw[2:]
+    low = raw.replace("\\", "/").lower()
+    home = os.path.expanduser("~")
+    for prefix, folder in _SPECIAL_FOLDER_PREFIXES:
+        if low == prefix or low.startswith(prefix + "/"):
+            tail = raw.replace("\\", "/")[len(prefix):].lstrip("/")
+            cand_dir = os.path.join(home, folder)
+            if os.path.isdir(cand_dir):
+                return os.path.normpath(os.path.join(cand_dir, tail) if tail else cand_dir)
+    if os.path.isabs(raw):
+        return os.path.normpath(raw)
+    return os.path.normpath(os.path.join(fallback, raw))
 
 
 class Toolkit:
     def __init__(self, cfg):
         self.cfg = cfg
-        self.workspace = cfg.get("workspace") or DATA_DIR
+        raw_ws = str(cfg.get("workspace") or "").strip()
+        ws_on = cfg.get("workspace_enabled", bool(raw_ws))
+        self.has_workspace = bool(raw_ws and ws_on)
+        self.workspace = raw_ws if self.has_workspace else (raw_ws or _default_work_dir())
         self.repl = Repl()
         self.jobs = {}
         self.tunnels = {}
@@ -923,35 +1022,264 @@ class Toolkit:
         start = max(1, int(offset or 1))
         lim = max(1, int(limit or 400))
         chunk = lines[start - 1:start - 1 + lim]
-        body = "".join("%5d | %s" % (i + start, ln.rstrip("\n")) for i, ln in enumerate(chunk))
+        body = "\n".join("%5d | %s" % (i + start, ln.rstrip("\r\n")) for i, ln in enumerate(chunk))
         text, dropped = truncate(body, MAX_OUT)
         return {"ok": True, "path": target, "lines_total": len(lines), "shown": "%d-%d" % (start, start + len(chunk) - 1),
                 "content": text, "truncated_chars": dropped}
 
-    def write_file(self, path=None, content="", mode="overwrite", **kw):
+    @staticmethod
+    def _unwrap_code_fence(text, target_path=""):
+        """Убирает случайную внешнюю обёртку ```python ... ``` у слабых моделей (кроме .md файлов)."""
+        if not text:
+            return text
+        ext = os.path.splitext(str(target_path or ""))[1].lower()
+        if ext in (".md", ".markdown", ".mdx", ".rst"):
+            return text
+        s = text.strip()
+        m = re.match(r"^```[A-Za-z0-9_+\-]*\r?\n([\s\S]*?)\r?\n```\s*$", s)
+        if m and "```" not in m.group(1):
+            return m.group(1) + ("\n" if text.endswith("\n") else "")
+        return text
+
+    @staticmethod
+    def _check_syntax_warning(target_path, text):
+        ext = os.path.splitext(str(target_path or ""))[1].lower()
+        if ext == ".py":
+            import ast
+            try:
+                ast.parse(text, filename=os.path.basename(target_path))
+            except SyntaxError as exc:
+                return "ВНИМАНИЕ: синтаксическая ошибка Python на строке %s: %s" % (exc.lineno, exc.msg)
+        elif ext == ".json" and text.strip():
+            try:
+                json.loads(text)
+            except ValueError as exc:
+                return "ВНИМАНИЕ: невалидный JSON: %s" % exc
+        return ""
+
+    @staticmethod
+    def _numbered_snippet(text, center_line=1, radius=4):
+        lines = (text or "").splitlines()
+        if not lines:
+            return ""
+        s0 = max(0, int(center_line) - 1 - radius)
+        s1 = min(len(lines), int(center_line) + radius)
+        return "\n".join("%5d | %s" % (i + 1, lines[i]) for i in range(s0, s1))
+
+    def make_dir(self, path=None, **kw):
+        if not path and kw:
+            for alt_k in ("dir", "directory", "folder", "name", "target"):
+                if kw.get(alt_k):
+                    path = kw[alt_k]
+                    break
+        if not path:
+            return {"ok": False, "error": "не указан path папки"}
         target = resolve_path(path, self.workspace)
+        if os.path.exists(target) and not os.path.isdir(target):
+            return {"ok": False, "error": "путь уже занят файлом: %s" % target}
+        existed = os.path.isdir(target)
+        os.makedirs(target, exist_ok=True)
+        return {"ok": True, "path": target, "created": not existed}
+
+    def move_file(self, src=None, dst=None, overwrite=True, **kw):
+        if not src or not dst:
+            return {"ok": False, "error": "нужны параметры src (откуда) и dst (куда)"}
+        src_p = resolve_path(src, self.workspace)
+        dst_p = resolve_path(dst, self.workspace)
+        if not os.path.exists(src_p):
+            return {"ok": False, "error": "исходный путь не найден: %s" % src_p}
+        if os.path.isdir(dst_p) and not os.path.isdir(src_p):
+            dst_p = os.path.join(dst_p, os.path.basename(src_p))
+        if os.path.exists(dst_p) and not overwrite:
+            return {"ok": False, "error": "целевой путь уже существует: %s" % dst_p}
+        os.makedirs(os.path.dirname(dst_p) or ".", exist_ok=True)
+        shutil.move(src_p, dst_p)
+        return {"ok": True, "src": src_p, "dst": dst_p, "path": dst_p}
+
+    def copy_file(self, src=None, dst=None, overwrite=True, **kw):
+        if not src or not dst:
+            return {"ok": False, "error": "нужны параметры src (откуда) и dst (куда)"}
+        src_p = resolve_path(src, self.workspace)
+        dst_p = resolve_path(dst, self.workspace)
+        if not os.path.exists(src_p):
+            return {"ok": False, "error": "исходный путь не найден: %s" % src_p}
+        if os.path.isdir(dst_p) and not os.path.isdir(src_p):
+            dst_p = os.path.join(dst_p, os.path.basename(src_p))
+        if os.path.exists(dst_p) and not overwrite:
+            return {"ok": False, "error": "целевой путь уже существует: %s" % dst_p}
+        os.makedirs(os.path.dirname(dst_p) or ".", exist_ok=True)
+        if os.path.isdir(src_p):
+            shutil.copytree(src_p, dst_p, dirs_exist_ok=bool(overwrite))
+        else:
+            shutil.copy2(src_p, dst_p)
+        return {"ok": True, "src": src_p, "dst": dst_p, "path": dst_p}
+
+    def delete_file(self, path=None, recursive=False, **kw):
+        if not path:
+            return {"ok": False, "error": "не указан path для удаления"}
+        target = resolve_path(path, self.workspace)
+        norm_t = os.path.normcase(os.path.abspath(target))
+        # Защита от случайного удаления корня диска или системных папок
+        if re.fullmatch(r"[a-z]:\\", norm_t) or norm_t in (
+            os.path.normcase(os.path.expanduser("~")),
+            os.path.normcase(os.path.abspath(DATA_DIR)),
+            os.path.normcase(os.path.dirname(os.path.abspath(DATA_DIR))),
+        ):
+            return {"ok": False, "error": "удаление корневой/системной директории заблокировано: %s" % target}
+        if not os.path.exists(target):
+            return {"ok": False, "error": "путь не найден: %s" % target}
+        if os.path.isdir(target):
+            if os.listdir(target) and not recursive:
+                return {"ok": False, "error": "папка не пуста (передай recursive=true, если нужно удалить со всем содержимым): %s" % target}
+            shutil.rmtree(target) if recursive else os.rmdir(target)
+            return {"ok": True, "deleted": target, "type": "dir"}
+        os.remove(target)
+        return {"ok": True, "deleted": target, "type": "file"}
+
+    def write_file(self, path=None, content="", mode="overwrite", **kw):
+        if not path:
+            return {"ok": False, "error": "не указан path файла"}
+        if content == "" and kw:
+            for alt_k in ("text", "code", "body", "data", "contents", "new_content", "replace"):
+                if alt_k in kw and kw[alt_k] is not None:
+                    content = str(kw[alt_k])
+                    break
+        content = "" if content is None else str(content)
+        target = resolve_path(path, self.workspace)
+        if mode != "append":
+            content = self._unwrap_code_fence(content, target)
         if mode == "append":
+            os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
             with open(target, "a", encoding="utf-8") as fh:
                 fh.write(content)
+            final_text = content
+            try:
+                with open(target, "r", encoding="utf-8", errors="replace") as rfh:
+                    final_text = rfh.read()
+            except Exception:
+                pass
         else:
             os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
             tmp = target + ".lh.tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 fh.write(content)
             os.replace(tmp, target)
-        return {"ok": True, "path": target, "bytes": os.path.getsize(target)}
+            final_text = content
+        out = {"ok": True, "path": target, "bytes": os.path.getsize(target), "lines": len(final_text.splitlines())}
+        warn = self._check_syntax_warning(target, final_text)
+        if warn:
+            out["syntax_warning"] = warn
+        return out
 
-    def edit_file(self, path=None, find=None, replace=None, all=False, **kw):
+    @staticmethod
+    def _strip_read_line_numbers(block):
+        """Убирает префиксы номеров строк `   12 | `, которые слабые 2B–8B модели часто копируют из read_file."""
+        lines = block.splitlines()
+        if not lines:
+            return block, False
+        num_re = re.compile(r"^\s*\d+\s*\|\s?(.*)$")
+        non_empty = [ln for ln in lines if ln.strip()]
+        if not non_empty or not all(num_re.match(ln) for ln in non_empty):
+            return block, False
+        cleaned = [num_re.match(ln).group(1) if num_re.match(ln) else ln for ln in lines]
+        return "\n".join(cleaned), True
+
+    def edit_file(self, path=None, find=None, replace=None, all=False, start_line=None, end_line=None, edits=None, **kw):
+        if not path:
+            return {"ok": False, "error": "не указан path файла"}
         target = resolve_path(path, self.workspace)
+        if replace is None and kw:
+            for alt_r in ("content", "code", "new_text", "new_str", "replacement"):
+                if alt_r in kw and kw[alt_r] is not None:
+                    replace = str(kw[alt_r])
+                    break
+
+        # Пакетный режим: edits=[{"find": "...", "replace": "..."}, ...]
+        if isinstance(edits, list) and edits:
+            if not os.path.exists(target):
+                return {"ok": False, "error": "нет файла: %s" % target}
+            applied = 0
+            last_res = None
+            for idx_e, item in enumerate(edits):
+                if not isinstance(item, dict):
+                    continue
+                sub = self.edit_file(
+                    path=target,
+                    find=item.get("find", item.get("old_str", item.get("old"))),
+                    replace=item.get("replace", item.get("new_str", item.get("new", ""))),
+                    all=bool(item.get("all", all)),
+                    start_line=item.get("start_line"),
+                    end_line=item.get("end_line"),
+                )
+                if not sub.get("ok"):
+                    return {"ok": False, "error": "ошибка на правке #%d (уже применено %d): %s" % (idx_e + 1, applied, sub.get("error")), "applied": applied}
+                applied += int(sub.get("replacements") or 1)
+                last_res = sub
+            return dict(last_res or {"ok": True, "path": target}, replacements=applied)
+
+        # Режим замены по номерам строк (1-based включительно, как в выводе read_file)
+        if start_line is not None and replace is not None:
+            if not os.path.exists(target):
+                return {"ok": False, "error": "нет файла: %s" % target}
+            with open(target, "r", encoding="utf-8", errors="replace") as fh:
+                src = fh.read()
+            eol = "\r\n" if "\r\n" in src else "\n"
+            trailing_nl = src.endswith(("\n", "\r\n")) or not src
+            src_lines = src.splitlines()
+            s_ln = max(1, int(start_line))
+            e_ln = max(s_ln - 1, int(end_line if end_line is not None else s_ln))
+            if s_ln > len(src_lines) + 1:
+                return {"ok": False, "error": "start_line=%d больше длины файла (%d строк)" % (s_ln, len(src_lines))}
+            rep_clean = self._unwrap_code_fence(str(replace), target)
+            stripped_rep, rep_nums = self._strip_read_line_numbers(rep_clean)
+            if rep_nums:
+                rep_clean = stripped_rep
+            rep_lines = [ln.rstrip("\r\n") for ln in rep_clean.replace("\r\n", "\n").split("\n")] if rep_clean != "" else []
+            new_lines = src_lines[:s_ln - 1] + rep_lines + src_lines[e_ln:]
+            new_src = eol.join(new_lines) + (eol if trailing_nl and new_lines else "")
+            tmp = target + ".lh.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(new_src)
+            os.replace(tmp, target)
+            out = {
+                "ok": True, "path": target, "replacements": 1,
+                "lines_replaced": "%d-%d" % (s_ln, e_ln),
+                "bytes": os.path.getsize(target),
+                "preview": self._numbered_snippet(new_src, s_ln),
+            }
+            warn = self._check_syntax_warning(target, new_src)
+            if warn:
+                out["syntax_warning"] = warn
+            return out
+
+        # Если модель вызвала edit_file с пустым find для создания нового/пустого файла — спасаем как write_file
+        if (find is None or find == "") and replace is not None and not os.path.exists(target):
+            return self.write_file(path=path, content=str(replace))
         if find is None or replace is None:
-            return {"ok": False, "error": "нужны find и replace"}
+            return {"ok": False, "error": "нужны параметры path + (find и replace) ЛИБО (start_line, end_line и replace), или используй write_file"}
+        find = self._unwrap_code_fence(str(find), target)
+        replace = self._unwrap_code_fence(str(replace), target)
         if not os.path.exists(target):
-            return {"ok": False, "error": "нет файла: %s" % target}
+            return {"ok": False, "error": "нет файла: %s (чтобы создать новый файл — используй write_file)" % target}
         with open(target, "r", encoding="utf-8", errors="replace") as fh:
             src = fh.read()
+        if find == "" and src == "":
+            return self.write_file(path=path, content=replace)
+        if find == "":
+            return {"ok": False, "error": "параметр find пуст — укажи заменяемый фрагмент текста, start_line/end_line или используй write_file"}
+
+        # Авто-очистка случайно скопированных номеров строк из read_file (`   12 | ...`)
+        if src.count(find) == 0 and "|" in find:
+            stripped_find, had_nums = self._strip_read_line_numbers(find)
+            if had_nums and stripped_find:
+                find = stripped_find
+                stripped_rep, rep_nums = self._strip_read_line_numbers(replace)
+                if rep_nums:
+                    replace = stripped_rep
+
+        # Уровень 1 и 2: буквальное совпадение + CRLF <-> LF
         count = src.count(find)
         if count == 0 and ("\r\n" in src or "\r\n" in find):
-            # Пробуем нормализацию переносов строк CRLF <-> LF
             if "\r\n" in src and "\r\n" not in find:
                 find_alt = find.replace("\n", "\r\n")
                 if src.count(find_alt) > 0:
@@ -964,17 +1292,146 @@ class Toolkit:
                     find = find_alt
                     replace = replace.replace("\r\n", "\n")
                     count = src.count(find)
-        if count == 0:
-            sample = "\n".join(src.splitlines()[:12])
-            return {"ok": False, "error": "фрагмент не найден буквально. Начало файла:\n%s" % sample}
-        if count > 1 and not all:
-            return {"ok": False, "error": "совпадений %d — уточни find или поставь all=true" % count}
-        new = src.replace(find, replace) if all else src.replace(find, replace, 1)
-        tmp = target + ".lh.tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(new)
-        os.replace(tmp, target)
-        return {"ok": True, "path": target, "replacements": count if all else 1, "bytes": os.path.getsize(target)}
+
+        if count > 0:
+            if count > 1 and not all:
+                return {"ok": False, "error": "совпадений %d — уточни find (добавь 1-2 соседние строки), укажи start_line/end_line или поставь all=true" % count}
+            first_pos = src.find(find)
+            edit_line = src[:max(0, first_pos)].count("\n") + 1
+            new = src.replace(find, replace) if all else src.replace(find, replace, 1)
+            tmp = target + ".lh.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(new)
+            os.replace(tmp, target)
+            out = {
+                "ok": True, "path": target, "replacements": count if all else 1,
+                "bytes": os.path.getsize(target),
+                "preview": self._numbered_snippet(new, edit_line),
+            }
+            warn = self._check_syntax_warning(target, new)
+            if warn:
+                out["syntax_warning"] = warn
+            return out
+
+        # Уровень 3, 4 и 5: построчное сопоставление (rstrip, indent и нормализация пробелов/пустых строк)
+        eol = "\r\n" if "\r\n" in src else "\n"
+        trailing_nl = src.endswith(("\n", "\r\n"))
+        src_lines = src.splitlines()
+        find_lines = [ln.rstrip("\r\n") for ln in find.strip("\r\n").splitlines()] if find.strip() else []
+        rep_lines = [ln.rstrip("\r\n") for ln in replace.replace("\r\n", "\n").split("\n")]
+
+        matched_spans = []  # list of (start_idx, end_idx_exclusive)
+        mode_used = ""
+        m_len = len(find_lines)
+        if m_len > 0 and m_len <= len(src_lines):
+            # 3. rstrip match (игнор trailing spaces)
+            f_rstrip = [ln.rstrip() for ln in find_lines]
+            for idx in range(len(src_lines) - m_len + 1):
+                if [s.rstrip() for s in src_lines[idx:idx + m_len]] == f_rstrip:
+                    matched_spans.append((idx, idx + m_len))
+            if matched_spans:
+                mode_used = "rstrip"
+            else:
+                # 4. strip match (гибкий к базовому отступу, когда 2B модель теряет пробелы слева)
+                f_strip = [ln.strip() for ln in find_lines]
+                if any(f_strip):
+                    for idx in range(len(src_lines) - m_len + 1):
+                        if [s.strip() for s in src_lines[idx:idx + m_len]] == f_strip:
+                            matched_spans.append((idx, idx + m_len))
+                    if matched_spans:
+                        mode_used = "indent"
+
+        # 5. Нормализация внутренних пробелов и пропуск пустых строк (спасает при мелких опечатках пробелов)
+        if not matched_spans and find_lines:
+            norm_ws = lambda s: re.sub(r"[ \t]+", " ", s.strip())
+            f_nonempty = [norm_ws(ln) for ln in find_lines if ln.strip()]
+            if f_nonempty:
+                src_nonempty = [(i, norm_ws(ln)) for i, ln in enumerate(src_lines) if ln.strip()]
+                k_len = len(f_nonempty)
+                for pos in range(len(src_nonempty) - k_len + 1):
+                    if [x[1] for x in src_nonempty[pos:pos + k_len]] == f_nonempty:
+                        s_i = src_nonempty[pos][0]
+                        e_i = src_nonempty[pos + k_len - 1][0] + 1
+                        matched_spans.append((s_i, e_i))
+                if matched_spans:
+                    mode_used = "ws_norm"
+
+        if matched_spans:
+            if len(matched_spans) > 1 and not all:
+                return {"ok": False, "error": "найдено %d похожих блоков по отступам — уточни find, укажи start_line/end_line или поставь all=true" % len(matched_spans)}
+            spans = matched_spans if all else [matched_spans[0]]
+            new_lines = list(src_lines)
+            first_edit_line = spans[0][0] + 1
+            for s_idx, e_idx in reversed(spans):
+                adj_rep = list(rep_lines)
+                if mode_used in ("indent", "ws_norm"):
+                    src_indent = 0
+                    find_indent = 0
+                    for sl in src_lines[s_idx:e_idx]:
+                        if sl.strip():
+                            src_indent = len(sl) - len(sl.lstrip(" "))
+                            break
+                    for fl in find_lines:
+                        if fl.strip():
+                            find_indent = len(fl) - len(fl.lstrip(" "))
+                            break
+                    delta_indent = src_indent - find_indent
+                    if delta_indent != 0:
+                        reindented = []
+                        for rl in adj_rep:
+                            if not rl.strip():
+                                reindented.append("")
+                            elif delta_indent > 0:
+                                reindented.append((" " * delta_indent) + rl)
+                            else:
+                                cur_sp = len(rl) - len(rl.lstrip(" "))
+                                cut = min(cur_sp, -delta_indent)
+                                reindented.append(rl[cut:])
+                        adj_rep = reindented
+                new_lines[s_idx:e_idx] = adj_rep
+            new_src = eol.join(new_lines) + (eol if trailing_nl and new_lines else "")
+            tmp = target + ".lh.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(new_src)
+            os.replace(tmp, target)
+            out = {
+                "ok": True, "path": target, "replacements": len(spans),
+                "bytes": os.path.getsize(target), "fuzzy": mode_used,
+                "preview": self._numbered_snippet(new_src, first_edit_line),
+            }
+            warn = self._check_syntax_warning(target, new_src)
+            if warn:
+                out["syntax_warning"] = warn
+            return out
+
+        # Подсказываем модели самый похожий кусок файла с номерами строк, чтобы со следующей попытки она попала точно!
+        import difflib
+        best_snippet = ""
+        if src_lines and find_lines:
+            win = max(1, min(len(src_lines), len(find_lines) + 2))
+            best_score = 0.0
+            best_idx = 0
+            needle = "\n".join(ln.strip() for ln in find_lines)
+            step = 1 if len(src_lines) <= 400 else max(1, win // 2)
+            for idx in range(0, max(1, len(src_lines) - win + 1), step):
+                cand = "\n".join(ln.strip() for ln in src_lines[idx:idx + win])
+                sc = difflib.SequenceMatcher(None, needle, cand).ratio()
+                if sc > best_score:
+                    best_score = sc
+                    best_idx = idx
+            if best_score >= 0.35:
+                s0 = max(0, best_idx - 2)
+                s1 = min(len(src_lines), best_idx + win + 2)
+                best_snippet = "\n".join("%5d | %s" % (i + 1, src_lines[i]) for i in range(s0, s1))
+        hint_block = best_snippet or "\n".join("%5d | %s" % (i + 1, src_lines[i]) for i in range(min(18, len(src_lines))))
+        return {
+            "ok": False,
+            "error": (
+                "фрагмент find не найден в %s. Используй edit_file со start_line/end_line по номерам строк ниже, "
+                "либо скопируй точный текст БЕЗ номеров строк в find, либо перезапиши файл через write_file:\n%s"
+                % (os.path.basename(target), hint_block[:1800])
+            ),
+        }
 
     def list_dir(self, path=None, limit=200, **kw):
         target = resolve_path(path, self.workspace)

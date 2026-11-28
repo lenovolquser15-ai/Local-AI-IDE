@@ -934,13 +934,26 @@ def search(query, count=8, engine="auto", timeout=DEFAULT_TIMEOUT, searxng_url=N
     secondary = list(SECONDARY_BROWSERS)
     general = list(GENERAL)
     engines_norm = dict(ENGINES_NORM)
+    obscura_enabled = bool(obscura_cfg and obscura_cfg.get("search_obscura"))
     if obscura_cfg:
         obscura_fn = _obscura_engine(obscura_cfg)
         engines_norm["obscura"] = obscura_fn
         primary = [obscura_fn if fn.__name__ == "obscura" else fn for fn in primary]
-        if obscura_cfg.get("search_obscura"):
+        if obscura_enabled:
             # Если Obscura явно включён в настройках, ставим его первым в Tier 1 перед Camoufox
             primary = [obscura_fn] + [fn for fn in primary if fn.__name__ != "obscura"]
+    if obscura_cfg is not None and not obscura_enabled:
+        # Не дёргаем Obscura в auto-режиме и не засоряем errors, если бинарник не установлен и CDP не поднят
+        try:
+            from . import obscura_browser as _ob_mod
+            _ob_ready = bool(
+                _ob_mod.find_executable(obscura_cfg)
+                or _ob_mod.is_cdp_alive(_ob_mod._cdp_url(obscura_cfg), timeout=0.2)
+            )
+        except Exception:
+            _ob_ready = False
+        if not _ob_ready:
+            primary = [fn for fn in primary if fn.__name__ != "obscura"]
     if searxng_url:
         searxng_fn = _searxng_engine(searxng_url)
         primary.insert(0, searxng_fn)

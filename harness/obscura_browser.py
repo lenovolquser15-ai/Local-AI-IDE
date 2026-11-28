@@ -34,12 +34,14 @@ def find_executable(cfg: Optional[Dict[str, Any]] = None) -> Optional[str]:
 
     home = os.path.expanduser("~")
     local_app = os.environ.get("LOCALAPPDATA", "")
+    root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     candidates = [
         os.path.join(home, ".obscura", "bin", exe_name),
         os.path.join(home, ".cargo", "bin", exe_name),
         os.path.join(local_app, "obscura", exe_name) if local_app else "",
         os.path.join(local_app, "Programs", "obscura", exe_name) if local_app else "",
-        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", exe_name),
+        os.path.join(root_dir, "data", "bin", exe_name),
+        os.path.join(root_dir, "bin", exe_name),
     ]
     for path in candidates:
         if path and os.path.isfile(path):

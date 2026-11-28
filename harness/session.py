@@ -255,20 +255,29 @@ def list_sessions(limit=None, query=""):
                 continue
             sid = name[:-6]
             path = os.path.join(sdir, name)
+            has_msgs = False
             try:
                 with open(path, "r", encoding="utf-8") as fh:
                     first = json.loads(fh.readline())
+                    for extra_line in fh:
+                        if '"t": "msg"' in extra_line or '"t":"msg"' in extra_line:
+                            has_msgs = True
+                            break
                 stat = os.stat(path)
             except (OSError, ValueError):
                 continue
-            title = first.get("title") or sid
+            raw_title = (first.get("title") or "").strip()
+            title = raw_title or "Новый чат"
             ws = normalize_ws(first.get("workspace") or "")
             ws_name = workspace_label(ws)
-            if query and query not in (title + " " + sid + " " + ws + " " + ws_name).casefold():
+            if query and query not in (title + " " + raw_title + " " + sid + " " + ws + " " + ws_name).casefold():
                 continue
             rows.append({
                 "id": sid,
                 "title": title,
+                "raw_title": raw_title,
+                "untitled": not bool(raw_title),
+                "has_messages": has_msgs,
                 "workspace": ws,
                 "workspace_name": ws_name,
                 "created": first.get("created"),

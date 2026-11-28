@@ -5,10 +5,16 @@ import os
 import time
 
 IGNORE_DIRS = {
-    ".git", "node_modules", "__pycache__", ".venv", "venv", "env",
-    "$RECYCLE.BIN", "AppData", "target", ".gradle", "dist", "build",
-    "_internal", ".pytest_cache", ".ruff_cache", "sessions", "shots", "jobs",
+    ".git", "node_modules", "__pycache__", ".venv", "venv", "env", "unsloth_venv",
+    "site-packages", "$RECYCLE.BIN", "AppData", "target", ".gradle", "dist", "build",
+    "_internal", ".pytest_cache", ".ruff_cache", ".wrangler", ".kilo",
+    "sessions", "shots", "jobs", "training", "models", "voices", "xtts_cache", "datasets",
 }
+
+
+def _is_ignored_dir(name):
+    low = name.lower()
+    return name in IGNORE_DIRS or low in IGNORE_DIRS or low.endswith("_venv") or low.endswith("-venv") or name.startswith(".")
 BINARY_EXTS = {
     ".exe", ".dll", ".pyd", ".so", ".dylib", ".bin", ".gguf", ".safetensors",
     ".pt", ".pth", ".onnx", ".zip", ".7z", ".rar", ".tar", ".gz", ".png",
@@ -17,8 +23,8 @@ BINARY_EXTS = {
 }
 
 MAX_TRACK_FILE_BYTES = 512 * 1024
-MAX_SCAN_FILES = 1600
-MAX_SCAN_SECONDS = 0.18
+MAX_SCAN_FILES = 6000
+MAX_SCAN_SECONDS = 1.5
 MAX_DIFF_LINES = 140
 MAX_SUMMARY_FILES = 40
 
@@ -90,11 +96,12 @@ class WorkspaceTracker:
     def __init__(self, workspace):
         self.workspace = os.path.abspath(workspace) if workspace else ""
         self._baseline = {}       # norm_path -> {"mtime_ns": int, "size": int, "sha1": str, "text": str|None}
+        self._baseline_truncated = False
         self._explicit_init = {}  # norm_path -> str|None (состояние ДО первого явного изменения)
         self._touched = set()     # norm_path всех явно затронутых файлов (даже вне workspace)
         self._path_display = {}   # norm_path -> original abs path
         if self.workspace and os.path.isdir(self.workspace):
-            self._baseline = self._scan_workspace()
+            self._baseline, self._baseline_truncated = self._scan_workspace()
 
     def _norm(self, path):
         abs_p = os.path.abspath(path)
@@ -114,16 +121,19 @@ class WorkspaceTracker:
 
     def _scan_workspace(self):
         snap = {}
+        truncated = False
         if not self.workspace or not os.path.isdir(self.workspace):
-            return snap
+            return snap, truncated
         deadline = time.monotonic() + MAX_SCAN_SECONDS
         count = 0
         for root, dirs, files in os.walk(self.workspace):
             if time.monotonic() > deadline or count >= MAX_SCAN_FILES:
+                truncated = True
                 break
-            dirs[:] = [d for d in dirs if d not in IGNORE_DIRS and not d.startswith(".")]
-            for fname in files:
+            dirs[:] = sorted([d for d in dirs if not _is_ignored_dir(d)])
+            for fname in sorted(files):
                 if count >= MAX_SCAN_FILES or time.monotonic() > deadline:
+                    truncated = True
                     break
                 if _is_ignored_file(fname):
                     continue
@@ -146,7 +156,7 @@ class WorkspaceTracker:
                     "sha1": sha1,
                     "text": text,
                 }
-        return snap
+        return snap, truncated
 
     def before_file_op(self, path):
         """Фиксирует состояние файла перед вызовом write_file / edit_file."""
@@ -167,6 +177,21 @@ class WorkspaceTracker:
         norm_p = self._norm(path)
         abs_p = self._path_display[norm_p]
         self._touched.add(norm_p)
+        rel = self._rel(abs_p)
+        if not os.path.exists(abs_p):
+            if before_text is None:
+                return None
+            _, removed, diff_txt, _ = compute_line_diff(before_text, None, rel_path=rel, max_lines=80)
+            return {
+                "path": abs_p,
+                "rel_path": rel,
+                "name": os.path.basename(abs_p),
+                "size_bytes": 0,
+                "status": "deleted",
+                "added": 0,
+                "removed": removed,
+                "diff": diff_txt,
+            }
         if not os.path.isfile(abs_p):
             return None
         try:
@@ -174,7 +199,9 @@ class WorkspaceTracker:
         except OSError:
             sz = 0
         after_text = _read_text_safe(abs_p)
-        rel = self._rel(abs_p)
+        if before_text is not None and after_text == before_text:
+            # Не спамим пустыми +0 -0 плашками, если файл перезаписали тем же текстом
+            return None
         if after_text is None:
             return {
                 "path": abs_p,
@@ -200,8 +227,13 @@ class WorkspaceTracker:
 
     def finalize(self):
         """Собирает итоговую сводку всех изменённых файлов за весь прогон / цель (`N files changed +X -Y`)."""
-        after_ws = self._scan_workspace()
-        candidate_norms = set(self._baseline.keys()) | set(after_ws.keys()) | set(self._touched)
+        after_ws, after_truncated = self._scan_workspace()
+        partial_scan = self._baseline_truncated or after_truncated
+        if partial_scan:
+            # При частичном скане большого дерева нельзя считать не отсканированные файлы добавленными/удалёнными!
+            candidate_norms = (set(self._baseline.keys()) & set(after_ws.keys())) | set(self._touched)
+        else:
+            candidate_norms = set(self._baseline.keys()) | set(after_ws.keys()) | set(self._touched)
         changed_files = []
         total_add = 0
         total_rem = 0

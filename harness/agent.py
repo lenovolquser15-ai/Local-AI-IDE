@@ -58,11 +58,17 @@ def detect_goal_intent(text):
     for pat in _GOAL_TRIGGERS:
         m = pat.match(raw)
         if m:
-            matched = True
             rest = raw[m.end():].strip()
-            objective = rest if rest else raw
+            # Если пользователь написал просто «поставь цель» без самой задачи — не запускаем пустую фантомную цель!
+            if len(rest) < 4:
+                return {"is_goal": False, "objective": raw, "criteria": ""}
+            matched = True
+            objective = rest
             break
     if not matched and _GOAL_INLINE_RE.search(raw):
+        cleaned_check = _GOAL_INLINE_RE.sub("", raw).strip(" :—-,.!?")
+        if len(cleaned_check) < 4:
+            return {"is_goal": False, "objective": raw, "criteria": ""}
         matched = True
         objective = raw
     if not matched:
@@ -186,6 +192,12 @@ def _estimate_units(messages):
     return total
 
 
+_NOISE_PREFIXES = (
+    "ЗАЦИКЛИВАНИЕ:", "ЦЕЛЬ НЕ ЗАКРЫТА:", "СТОП:", "Твой последний ответ не распознан",
+    "ЖЁСТКОЕ СЖАТИЕ:", "КРАТКО О ПРЕДЫДУЩИХ",
+)
+
+
 def fold(messages, budget, keep_tail=8):
     """Replace old turns with a digest instead of paying for an extra summariser call."""
     if _estimate_units(messages) <= budget:
@@ -196,7 +208,10 @@ def fold(messages, budget, keep_tail=8):
     old, tail = rest[:keep_from], rest[keep_from:]
     lines = []
     for msg in old:
-        text = vision_mod.content_text(msg.get("content")).replace("\n", " ")[:220]
+        raw_txt = vision_mod.content_text(msg.get("content")).strip()
+        if any(raw_txt.startswith(p) for p in _NOISE_PREFIXES):
+            continue
+        text = raw_txt.replace("\n", " ")[:220]
         shots = len(vision_mod.content_images(msg.get("content")))
         if shots:
             text += " [изображений: %d]" % shots
@@ -239,7 +254,10 @@ def fold_hard(messages, budget):
             text = text.split("СВЁРНУТАЯ ИСТОРИЯ:", 1)[1]
         squeezed.extend(line for line in text.splitlines() if line.strip())
     for msg in rest[:-4]:
-        text = vision_mod.content_text(msg.get("content")).replace("\n", " ")[:160]
+        raw_txt = vision_mod.content_text(msg.get("content")).strip()
+        if any(raw_txt.startswith(p) for p in _NOISE_PREFIXES):
+            continue
+        text = raw_txt.replace("\n", " ")[:160]
         if msg.get("tool_calls"):
             names = [c.get("function", {}).get("name", "?") for c in msg["tool_calls"]]
             text = "вызвал %s; %s" % (",".join(names), text)
@@ -380,16 +398,24 @@ REFINE_PROMPT = (
 
 
 def refine_goal(llm, goal, stop=None):
-    """Модель сама переформулирует цель и критерий; при любом сбое остаётся исходная формулировка."""
+    """Модель сама переформулирует цель и критерий; для компактных <=3.8B моделей пропускаем,
+    чтобы они не копировали примеры из системного промпта вместо задачи пользователя."""
+    if llm_mod.LLM.is_compact_model(getattr(llm, "model", "")):
+        return None
+    orig_brief = _goal_brief(goal)
     try:
         raw = llm.complete([{"role": "system", "content": REFINE_PROMPT},
-                            {"role": "user", "content": _goal_brief(goal)}], protocol="json", stop=stop)
+                            {"role": "user", "content": orig_brief}], protocol="json", stop=stop)
         blob = llm_mod._balanced_object(llm_mod.strip_reasoning(raw.get("content") or ""))
         if not isinstance(blob, dict):
             return None
         objective = str(blob.get("objective") or "").strip()
         criteria = str(blob.get("criteria") or "").strip()
         if not objective:
+            return None
+        # Защита от галлюцинации текста самого REFINE_PROMPT на слабых моделях
+        joined_check = (objective + " " + criteria).lower()
+        if "ssh/vps" in joined_check and "ssh" not in orig_brief.lower() and "vps" not in orig_brief.lower():
             return None
         plan = [str(s).strip() for s in (blob.get("plan") or []) if str(s).strip()][:8]
         checklist = [str(s).strip() for s in (blob.get("checklist") or []) if str(s).strip()][:8]
@@ -418,7 +444,7 @@ class Agent:
         self._reserve_cache = {}
         self.squeeze = str(cfg.get("context_mode", "auto"))  # off | auto | hard | always
         self.perm_mode = (cfg.get("permissions") or {}).get("mode", "auto")
-        self.goal_rounds = int(cfg.get("goal_rounds", 6))
+        self.goal_rounds = int(cfg.get("goal_rounds", 10))
         self.goal = None
         self.goal_state = None
         self.checklist = []
@@ -487,25 +513,43 @@ class Agent:
                 "нужен другой (интернет, другой инструмент, другой путь)." % (name, n))
 
     def _watch_repeat_ok(self, name, args):
-        """Тот же успешный поиск повторяется — результат не изменится, а шаги тратятся."""
-        if name != "web_search":
-            return ""
-        query = str((args or {}).get("query") or "")[:120]
+        """Тот же успешный вызов повторяется без промежуточных правок — пора переходить к ответу или менять шаг."""
+        if name in ("write_file", "edit_file"):
+            # После реальной правки файла повторный запуск теста/чтения законен — сбрасываем счётчики чтения/shell
+            for k in list(self.repeats_ok.keys()):
+                if not k.startswith("web_search"):
+                    self.repeats_ok.pop(k, None)
         key = name + json.dumps(args or {}, sort_keys=True, ensure_ascii=False)[:400]
         self.repeats_ok[key] = self.repeats_ok.get(key, 0) + 1
         n = self.repeats_ok[key]
-        if n < REPEAT_SEARCH_AT:
-            return ""
-        self._loop_tool = name
-        if n < LOOP_STOP_AT:
-            return ("ТЫ ПОВТОРЯЕШЬ ТОТ ЖЕ ЗАПРОС (%s) уже %d %s — выдача будет такой же. Смени формулировку, "
-                    "уточни запрос или укажи другой источник: engine=rightdao, engine=wikipedia, engine=bing, "
-                    "engine=github, engine=stackoverflow. Если нужный факт уже есть в выдаче — используй его."
-                    % (query, n, _plural(n, "раз", "раза", "раз")))
-        self.stalled = True
-        self._loop_count = n
-        return ("СТОП: один и тот же поисковый запрос повторён %d %s — измени формулировку или источник."
-                % (n, _plural(n, "раз", "раза", "раз")))
+        if name == "web_search":
+            query = str((args or {}).get("query") or "")[:120]
+            if n < REPEAT_SEARCH_AT:
+                return ""
+            self._loop_tool = name
+            if n < LOOP_STOP_AT:
+                return ("ТЫ ПОВТОРЯЕШЬ ТОТ ЖЕ ЗАПРОС (%s) уже %d %s — выдача будет такой же. Смени формулировку, "
+                        "уточни запрос или укажи другой источник: engine=rightdao, engine=wikipedia, engine=bing, "
+                        "engine=github, engine=stackoverflow. Если нужный факт уже есть в выдаче — используй его."
+                        % (query, n, _plural(n, "раз", "раза", "раз")))
+            self.stalled = True
+            self._loop_count = n
+            return ("СТОП: один и тот же поисковый запрос повторён %d %s — измени формулировку или источник."
+                    % (n, _plural(n, "раз", "раза", "раз")))
+        if name in ("shell", "powershell", "read_file", "list_dir", "grep", "glob", "write_file", "edit_file"):
+            if n < 2:
+                return ""
+            self._loop_tool = name
+            if n < 4:
+                if self.goal:
+                    return ("ВЫЗОВ %s С ЭТИМИ ЖЕ АРГУМЕНТАМИ УЖЕ УСПЕШНО ВЫПОЛНЕН! Не повторяй его снова. "
+                            "Отметь проверенные пункты через check_goal_point и закрой цель через finish_goal." % name)
+                return ("ВЫЗОВ %s С ЭТИМИ ЖЕ АРГУМЕНТАМИ УЖЕ УСПЕШНО ВЫПОЛНЕН! Больше НЕ вызывай инструменты повторно — "
+                        "напиши пользователю короткий итоговый ответ обычным текстом на русском языке о том, что сделано." % name)
+            self.stalled = True
+            self._loop_count = n
+            return "СТОП: повтор одного и того же успешного вызова %s %d раз подряд." % (name, n)
+        return ""
 
     def _goal_nudge(self, turn):
         """Подсказка между подходами цели. Чем глубже модель застряла, тем настойчивее
@@ -606,6 +650,7 @@ class Agent:
         self.bridge.emit(dict(snap, type="speed"))
 
     def _record_call(self, call):
+        self._last_file_edit = None
         raw_name = call["function"]["name"]
         raw_args_str = call["function"].get("arguments") or "{}"
         try:
@@ -615,7 +660,7 @@ class Agent:
             if isinstance(repaired, dict):
                 args = repaired
             else:
-                return raw_name, {}, {"ok": False, "error": "кривой JSON в arguments: %s" % _short(raw_args_str, 300)}, None
+                return raw_name, {}, {"ok": False, "error": "кривой JSON в arguments: %s" % _short(raw_args_str, 300)}
         if not isinstance(args, dict):
             args = {}
         known_ext = {s["name"] for s in schemas.entries(self.profile, self.cfg)}
@@ -626,16 +671,16 @@ class Agent:
             text = (answer or {}).get("text") or ""
             if not text:
                 self._soft_fail = True
-            return name, args, {"ok": bool(text), "answered": True, "answer": text or "(пользователь промолчал)"}, None
+            return name, args, {"ok": bool(text), "answered": True, "answer": text or "(пользователь промолчал)"}
         if name == "check_goal_point":
             if not self.goal or not self.checklist:
-                return name, args, {"ok": False, "error": "чеклист цели не задан — отмечать нечего"}, None
+                return name, args, {"ok": False, "error": "чеклист цели не задан — отмечать нечего"}
             try:
                 idx = int(args.get("index"))
             except (TypeError, ValueError):
                 idx = 0
             if idx < 1 or idx > len(self.checklist):
-                return name, args, {"ok": False, "error": "номер пункта вне чеклиста: 1..%d" % len(self.checklist)}, None
+                return name, args, {"ok": False, "error": "номер пункта вне чеклиста: 1..%d" % len(self.checklist)}
             done = args.get("done", True)
             done = True if done is None else bool(done)
             evidence = str(args.get("evidence") or "").strip()
@@ -643,11 +688,11 @@ class Agent:
                 self._soft_fail = True
                 return name, args, {"ok": False, "error":
                     "ПУНКТ НЕ ПРОВЕРЕН: сначала проверь этот пункт реальным инструментом (команда, файл или "
-                    "screenshot), затем отметь его с evidence из вывода проверки."}, None
+                    "screenshot), затем отметь его с evidence из вывода проверки."}
             if done and not evidence:
                 self._soft_fail = True
                 return name, args, {"ok": False, "error":
-                    "нет evidence: укажи, что именно показала проверка этого пункта."}, None
+                    "нет evidence: укажи, что именно показала проверка этого пункта."}
             item = self.checklist[idx - 1]
             item["done"] = done
             item["evidence"] = evidence
@@ -655,14 +700,14 @@ class Agent:
             self.bridge.emit({"type": "goal", "state": "point", "round": self.rounds,
                               "index": idx, "done": done, "evidence": _short(evidence, 300),
                               "points": [dict(p) for p in self.checklist], "remaining": remaining})
-            return name, args, {"ok": True, "index": idx, "done": done, "remaining": remaining}, None
+            return name, args, {"ok": True, "index": idx, "done": done, "remaining": remaining}
         if name == "finish_goal":
             achieved = bool(args.get("achieved"))
             if achieved and self.goal and not self._real_tools:
                 self._soft_fail = True
                 return name, args, {"ok": False, "error":
                     "ЦЕЛЬ НЕ ПРОВЕРЕНА: сначала выполни действие и проверь результат реальным инструментом "
-                    "(команда, файл или screenshot), потом вызови finish_goal с evidence из вывода проверки."}, None
+                    "(команда, файл или screenshot), потом вызови finish_goal с evidence из вывода проверки."}
             self.goal_state = {"achieved": achieved,
                                "summary": args.get("summary") or "", "evidence": args.get("evidence") or ""}
             remaining = [i for i, p in enumerate(self.checklist, 1) if not p["done"]] if self.checklist else []
@@ -674,7 +719,7 @@ class Agent:
                               "achieved": self.goal_state["achieved"],
                               "summary": self.goal_state["summary"],
                               "evidence": _short(self.goal_state["evidence"], 600)})
-            return name, args, {"ok": True, "recorded": True, "achieved": self.goal_state["achieved"]}, None
+            return name, args, {"ok": True, "recorded": True, "achieved": self.goal_state["achieved"]}
         self.bridge.emit({"type": "tool_start", "tool": name, "args": _short(args, ARGS_LIMIT)})
         decision, reason = permissions.decide(name, args, self.perm_mode)
         if decision == "deny":
@@ -684,23 +729,37 @@ class Agent:
                                           "поэтому выполнение заблокировано. Не пробуй обходным путём. "
                                           "Реши задачу иначе: web_fetch/web_search по нужному адресу, другой "
                                           "инструмент или правка конфигурации. Если без этого никак — спроси "
-                                          "пользователя через ask_user." % reason)}, None
+                                          "пользователя через ask_user." % reason)}
         if decision == "confirm":
             reply = self.bridge.ask("approve", {"tool": name, "args": args, "reason": reason,
                                                 "preview": _short(args, ARGS_LIMIT)})
             if not reply or not reply.get("allow"):
                 self._soft_fail = True
                 return name, args, {"ok": False,
-                                    "error": "ОТКАЗАНО ПОЛЬЗОВАТЕЛЕМ (%s). Сделай иначе или спроси, что именно нужно." % reason}, None
+                                    "error": "ОТКАЗАНО ПОЛЬЗОВАТЕЛЕМ (%s). Сделай иначе или спроси, что именно нужно." % reason}
         target_file = None
+        src_file = None
         before_text = None
-        if self.changes and name in ("write_file", "edit_file") and args.get("path"):
-            target_file = tools_mod.resolve_path(args.get("path"), getattr(self.tools, "workspace", None))
-            before_text = self.changes.before_file_op(target_file)
+        before_src_text = None
+        canon_name, norm_args = tools_mod.normalize_tool_call(name, args)
+        ws_base = getattr(self.tools, "workspace", None)
+        if self.changes:
+            if canon_name in ("write_file", "edit_file", "delete_file") and norm_args.get("path"):
+                target_file = tools_mod.resolve_path(norm_args.get("path"), ws_base)
+                before_text = self.changes.before_file_op(target_file)
+            elif canon_name in ("move_file", "copy_file") and norm_args.get("src") and norm_args.get("dst"):
+                src_file = tools_mod.resolve_path(norm_args.get("src"), ws_base)
+                target_file = tools_mod.resolve_path(norm_args.get("dst"), ws_base)
+                if canon_name == "move_file":
+                    before_src_text = self.changes.before_file_op(src_file)
+                before_text = self.changes.before_file_op(target_file)
         result = self.tools.call(name, args)
-        file_edit = None
-        if self.changes and target_file and isinstance(result, dict) and result.get("ok"):
-            file_edit = self.changes.after_file_op(target_file, before_text=before_text)
+        if self.changes and isinstance(result, dict) and result.get("ok"):
+            actual_target = result.get("path") or target_file
+            if src_file and canon_name == "move_file":
+                self.changes.after_file_op(src_file, before_text=before_src_text)
+            if actual_target:
+                self._last_file_edit = self.changes.after_file_op(actual_target, before_text=before_text)
         try:
             from . import dashboard as _dash
             _dash.record_tool_call(ok=bool(isinstance(result, dict) and result.get("ok", True)))
@@ -708,9 +767,12 @@ class Agent:
             pass
         if isinstance(result, dict) and result.get("ok"):
             self._real_tools += 1
-        return name, args, result, file_edit
+        return name, args, result
 
     def _observe(self, name, args, result, file_edit=None):
+        if file_edit is None:
+            file_edit = getattr(self, "_last_file_edit", None)
+            self._last_file_edit = None
         image = ((result.get("path") or result.get("screenshot") or result.get("image"))
                  if isinstance(result, dict) and name in ("screenshot", "game_control", "generate_image") else None)
         ev = {"type": "tool", "tool": name, "args": args if isinstance(args, dict) and len(json.dumps(args, ensure_ascii=False)) <= ARGS_LIMIT else _short(args, ARGS_LIMIT),
@@ -756,6 +818,10 @@ class Agent:
             self.bridge.emit(self._context_event(folded, protocol))
             try:
                 from . import thermal as thermal_mod
+                thermal_mod.wait_for_quiet_thermal(self.cfg, bridge=self.bridge, stop_event=self.bridge.stop)
+                if self.bridge.stop.is_set():
+                    stopped = True
+                    break
                 th = thermal_mod.get_thermal_status(self.cfg)
                 if th.get("status") == "critical" and not getattr(self, "_warned_thermal_crit", False):
                     self._warned_thermal_crit = True
@@ -773,11 +839,17 @@ class Agent:
                 # (<tool_call>, {"tool":...}, {"final":...}) не мелькал сырым кодом в пузыре ответа
                 stream_state = {"buf": "", "suppress": False, "started": False}
 
+                _SUPPRESS_TAGS = (
+                    "<tool_call>", "<Seed:tool_call>", "[TOOL_CALLS]", "<function=", "<invoke",
+                    "<write_file>", "<edit_file>", "<read_file>", "<make_dir>", "<move_file>", "<copy_file>", "<delete_file>",
+                    "<shell>", "<list_dir>", "<grep>", "<python>",
+                )
+
                 def _smart_delta(piece):
                     if protocol != "json":
-                        if "<tool_call>" in piece or "[TOOL_CALLS]" in piece or "<function=" in piece:
+                        if any(t in piece for t in _SUPPRESS_TAGS):
                             stream_state["suppress"] = True
-                            idx = min(x for x in (piece.find("<tool_call>"), piece.find("[TOOL_CALLS]"), piece.find("<function=")) if x >= 0)
+                            idx = min(x for x in (piece.find(t) for t in _SUPPRESS_TAGS) if x >= 0)
                             if idx > 0:
                                 self._delta(piece[:idx])
                             return
@@ -793,7 +865,7 @@ class Agent:
                     if not stream_state["started"]:
                         if len(probe) < 18 and (probe[0] in "{[`<" or "Action:"[:len(probe)] == probe):
                             return
-                        if probe.startswith(("{", "[", "```", "<tool_call>", "<Seed:tool_call>", "<function=", "<invoke", "[TOOL_CALLS]", "Action:")):
+                        if probe.startswith(("{", "[", "```", "Action:") + _SUPPRESS_TAGS):
                             stream_state["suppress"] = True
                             return
                         stream_state["started"] = True
@@ -802,7 +874,7 @@ class Agent:
                     else:
                         out_chunk = stream_state["buf"]
                         stream_state["buf"] = ""
-                    for marker in ("<tool_call>", "<Seed:tool_call>", "[TOOL_CALLS]", "<function=", "<invoke", '{"tool"'):
+                    for marker in _SUPPRESS_TAGS + ('{"tool"',):
                         mpos = out_chunk.find(marker)
                         if mpos != -1:
                             if mpos > 0:
@@ -862,9 +934,9 @@ class Agent:
                 blocks = []
                 shots = []
                 for call in parsed["calls"]:
-                    name, args, result, f_edit = self._record_call(call)
+                    name, args, result = self._record_call(call)
                     hint = self._watch_loop(name, args, result)
-                    blocks.append("[%s] -> %s%s" % (name, self._observe(name, args, result, file_edit=f_edit),
+                    blocks.append("[%s] -> %s%s" % (name, self._observe(name, args, result),
                                                     ("\n" + hint) if hint else ""))
                     shot = self._shot_for(name, result)
                     if shot:
@@ -880,7 +952,7 @@ class Agent:
                     failure = ("зацикливание: %s упал с одними и теми же аргументами %d раз подряд"
                                % (name, self._loop_count))
                     break
-                if self.goal and self.goal_state:
+                if self.goal_state:
                     answer = self.goal_state["summary"]
                     break
                 continue
@@ -905,9 +977,9 @@ class Agent:
                     blocks = []
                     shots = []
                     for call in calls:
-                        name, args, result, f_edit = self._record_call(call)
+                        name, args, result = self._record_call(call)
                         hint = self._watch_loop(name, args, result)
-                        blocks.append("[%s] -> %s%s" % (name, self._observe(name, args, result, file_edit=f_edit),
+                        blocks.append("[%s] -> %s%s" % (name, self._observe(name, args, result),
                                                         ("\n" + hint) if hint else ""))
                         shot = self._shot_for(name, result)
                         if shot:
@@ -923,8 +995,8 @@ class Agent:
                     if content:
                         self.bridge.emit({"type": "plan", "text": content})
                     for call in calls:
-                        name, args, result, f_edit = self._record_call(call)
-                        text = self._observe(name, args, result, file_edit=f_edit)
+                        name, args, result = self._record_call(call)
+                        text = self._observe(name, args, result)
                         hint = self._watch_loop(name, args, result)
                         if hint:
                             text += "\n" + hint
@@ -942,7 +1014,7 @@ class Agent:
                     failure = ("зацикливание: %s упал с одними и теми же аргументами %d раз подряд"
                                % (name, self._loop_count))
                     break
-                if self.goal and self.goal_state:
+                if self.goal_state:
                     answer = self.goal_state["summary"]
                     break
                 continue
@@ -958,6 +1030,10 @@ class Agent:
                 self.bridge.emit({"type": "user", "text": note, "images": len(shots)})
                 continue
             if self._retry_format(messages, content, content, "native"):
+                if getattr(self, "_switch_to_json_protocol", False):
+                    self._switch_to_json_protocol = False
+                    protocol = "json"
+                    messages[0]["content"] = self._system("json")
                 continue
             answer = content
             break
@@ -965,29 +1041,80 @@ class Agent:
                 "failure": failure, "stalled": self.stalled, "real_tools": self._real_tools - tools_before}
 
     def _retry_format(self, messages, content, parsed_text, protocol="json"):
-        """Модель вместо ответа переписала наблюдения или выдала пустоту.
-
-        Раньше такой ход просто закрывал прогон пустым ответом. Теперь харнес
-        говорит ей нужный формат и даёт ещё попытку — прогон не должен вставать
-        из-за того, что модель сбилась с протокола.
-        """
+        """Модель вместо ответа переписала наблюдения, выдала пустоту, либо (на слабых 2B моделях)
+        начала давать текстовые советы / имитировать вызов инструментов словами, не вызвав реальный инструмент."""
         text = (parsed_text or "").strip()
-        echoed = bool(re.search(r"(^|\n)\s*user:\s*\[|(^|\n)\s*\[(web_fetch|web_search|read_file|shell|browser)\]\s*->",
-                                content or "", re.I))
+        echoed = bool(
+            re.search(r"(^|\n)\s*user:\s*\[|(^|\n)\s*\[(web_fetch|web_search|read_file|shell|browser)\]\s*->", content or "", re.I)
+            or any(text.startswith(p) for p in _NOISE_PREFIXES)
+        )
+
+        # Action Guard: если пользователь просил действие (допилить/сделать/изменить/создать файл или проект),
+        # либо модель словами описывает вызов инструмента («Я запускаю web_search»), но НЕ вызвала ни одного реального инструмента!
+        if text and not echoed and self._real_tools == 0 and not getattr(self, "_action_nudged", False):
+            req_low = (getattr(self, "_user_request_text", "") or "").lower()
+            ans_low = text.lower()
+            wants_file_op = bool(re.search(
+                r"(допил|сдела[йт]|созда[йт]|напиш[ие]|измен[ия]|отредактиру|редакт|исправ[ьи]|почин[иь]|фикс|добав[ьи]|обнов[ия]|замен[ия]|перепиш[ие])",
+                req_low,
+            )) and (
+                bool(re.search(r"[\w.\-/\\ ]+\.(py|js|ts|jsx|tsx|html|css|json|md|txt|bat|cmd|ps1|sh|yaml|yml|toml|ini|cpp|c|h|rs|go)\b", req_low + " " + text, re.I))
+                or any(w in req_low for w in ("файл", "скрипт", "код", "проект", "папк", "репо", "авторег"))
+                or bool(self.goal)
+            )
+            claimed_fake_edit = bool(re.search(
+                r"(файл\s+(создан|измен[её]н|обновл[её]н|сохран[её]н|записан|отредактирован)|"
+                r"я\s+(создал[а]?|изменил[а]?|обновил[а]?|отредактировал[а]?|записал[а]?|исправил[а]?)\s+файл)",
+                ans_low,
+            ))
+            simulated_tool_prose = bool(re.search(
+                r"я\s+(запускаю|использую|вызываю|выполняю|открываю|проверяю\s+через)\s+`?(web_search|web_fetch|read_file|write_file|edit_file|shell|powershell|list_dir|grep|python)\b",
+                ans_low,
+            ))
+            if claimed_fake_edit or simulated_tool_prose or wants_file_op:
+                self._action_nudged = True
+                # Если модель в native-режиме проигнорировала tools и начала писать советы текстом —
+                # переключаем её на прямой XML/JSON протокол, с которым даже 2B справляется без промахов!
+                effective_proto = protocol
+                if protocol == "native" and (self.llm.is_compact_model(self.llm.model) or "abliterated" in str(self.llm.model or "").lower()):
+                    self._switch_to_json_protocol = True
+                    effective_proto = "json"
+                if effective_proto == "json":
+                    nudge = (
+                        "СТОП: не пиши советы текстом — у тебя есть реальный доступ к рабочей папке проекта на диске! "
+                        "Выполни задачу реальными инструментами прямо сейчас.\n"
+                        "Шаг 1 — если нужно посмотреть файлы папки, выведи ТОЛЬКО этот JSON:\n"
+                        "{\"tool\":\"list_dir\",\"args\":{}}\n"
+                        "Или чтобы сразу записать файл на диск, выведи XML:\n"
+                        "<write_file>\n<path>имя_файла.py</path>\n<content>\n# код файла\n</content>\n</write_file>"
+                    )
+                else:
+                    nudge = (
+                        "СТОП: не давай советы текстом — реально выполни действие инструментами! "
+                        "Сначала посмотри файлы проекта через list_dir / read_file, а затем создай или измени файлы через write_file / edit_file."
+                    )
+                self.bridge.emit({"type": "notice", "text": "модель ответила текстом вместо работы с файлами — включаю прямое выполнение инструментов…"})
+                shown = (content or "").strip()
+                if shown:
+                    if len(shown) > 800:
+                        shown = shown[:800] + "…"
+                    messages.append({"role": "assistant", "content": shown})
+                messages.append({"role": "user", "content": nudge})
+                session_mod.message(self.sid, "user", nudge)
+                return True
+
         if text and not echoed:
             return False
         if self._format_retries >= FORMAT_RETRIES:
             return False
         self._format_retries += 1
         if protocol == "json":
-            hint = ("Твой последний ответ не распознан. Ответь РОВНО одним JSON-объектом без пояснений: "
-                    "{\"tool\":\"<имя_инструмента>\",\"args\":{...}} — или {\"final\":\"<ответ>\"}. "
-                    "Не переписывай наблюдения из предыдущих сообщений и не выдумывай адреса — "
-                    "бери факты из того, что уже вернули инструменты.")
+            hint = ("Твой последний ответ не распознан. Вызови инструмент через XML (<write_file><path>...</path><content>...</content></write_file>) "
+                    "или JSON: {\"tool\":\"<имя_инструмента>\",\"args\":{...}} — либо дай чистый финальный ответ. "
+                    "Не переписывай наблюдения из предыдущих сообщений.")
         else:
             hint = ("Твой последний ответ не распознан как ответ по задаче. Дай СРАЗУ готовый текст ответа "
-                    "и не переписывай наблюдения из предыдущих сообщений — бери факты из того, что уже "
-                    "вернули инструменты.")
+                    "или вызови нужный инструмент (write_file / edit_file / read_file / shell).")
         self.bridge.emit({"type": "notice", "text": hint})
         shown = (content or "").strip()
         if shown:
@@ -1019,9 +1146,13 @@ class Agent:
             pass
 
     def _fit_profile(self):
-        """Тесное окно не тянет полную схему: full оставляем, только если на диалог остаётся запас."""
+        """Тесное окно или сверхкомпактная модель (<=3.8B) получают чистый core-профиль (16 главных инструментов)."""
         if self.profile != "full":
             return False
+        if self.llm.is_compact_model(self.llm.model):
+            self.profile = "core"
+            self._reserve_cache.clear()
+            return True
         tools_units = self._tools_units("native")
         left = self.window_units - tools_units - self._answer_units()
         if left >= MIN_DIALOG_UNITS:
@@ -1035,9 +1166,12 @@ class Agent:
         return True
 
     def run(self, user_text, history=None, goal=None, image=None, images=None):
+        self._user_request_text = user_text or ""
+        self._action_nudged = False
         self._sync_context_window()
         self._fit_profile()
-        self.changes = changes_mod.WorkspaceTracker(getattr(self.tools, "workspace", None))
+        tracked_ws = getattr(self.tools, "workspace", None) if getattr(self.tools, "has_workspace", False) else ""
+        self.changes = changes_mod.WorkspaceTracker(tracked_ws)
         protocol = self.cfg.get("tool_protocol", "auto")
         if protocol == "auto":
             protocol = self.llm.probe_protocol(schemas.native_tools(self.profile, self.cfg))
@@ -1058,16 +1192,19 @@ class Agent:
         self.truncated = 0
         self._real_tools = 0
         if self.goal:
-            self.bridge.emit({"type": "notice", "text": "уточняю цель и критерий готовности…"})
-            refined = refine_goal(self.llm, self.goal, stop=self.bridge.stop)
-            if refined:
-                self.goal = dict(self.goal, **refined)
-                self.bridge.emit({"type": "goal", "state": "refined", "round": 0,
-                                  "objective": self.goal.get("objective") or "",
-                                  "criteria": self.goal.get("criteria") or "",
-                                  "plan": refined.get("plan") or []})
-                if refined.get("plan"):
-                    self.bridge.emit({"type": "plan", "text": "План: " + " → ".join(refined["plan"])})
+            is_continue = bool(self.goal.get("continue_from"))
+            refined = None
+            if not is_continue:
+                self.bridge.emit({"type": "notice", "text": "уточняю цель и критерий готовности…"})
+                refined = refine_goal(self.llm, self.goal, stop=self.bridge.stop)
+                if refined:
+                    self.goal = dict(self.goal, **refined)
+                    self.bridge.emit({"type": "goal", "state": "refined", "round": 0,
+                                      "objective": self.goal.get("objective") or "",
+                                      "criteria": self.goal.get("criteria") or "",
+                                      "plan": refined.get("plan") or []})
+                    if refined.get("plan"):
+                        self.bridge.emit({"type": "plan", "text": "План: " + " → ".join(refined["plan"])})
             points = []
             if refined and refined.get("checklist"):
                 points = list(refined["checklist"])
@@ -1077,14 +1214,15 @@ class Agent:
                 points = [self.goal["objective"].strip()]
             self.checklist = [{"text": p, "done": False, "evidence": ""} for p in points[:8]]
             messages.append({"role": "system", "content": schemas.GOAL_INSTRUCTION})
-            user_text = _goal_brief(self.goal)
-            if self.checklist:
-                user_text += "\n" + _checklist_text(self.checklist)
+            if not is_continue:
+                user_text = _goal_brief(self.goal)
+                if self.checklist:
+                    user_text += "\n" + _checklist_text(self.checklist)
             self.bridge.emit({"type": "goal", "state": "started", "round": 0,
                               "objective": self.goal.get("objective") or "",
                               "criteria": self.goal.get("criteria") or "",
                               "rounds": _goal_rounds_limit(self.goal, self.goal_rounds)})
-            if self.checklist:
+            if self.checklist and not is_continue:
                 self.bridge.emit({"type": "goal", "state": "checklist", "round": 0,
                                   "objective": self.goal.get("objective") or "",
                                   "points": [dict(p) for p in self.checklist]})
@@ -1138,7 +1276,9 @@ class Agent:
             self.rounds += 1
             if not infinite and self.rounds >= rounds_limit:
                 self.bridge.emit({"type": "goal", "state": "exhausted", "round": self.rounds,
+                                  "rounds_limit": rounds_limit,
                                   "objective": self.goal.get("objective") or "",
+                                  "criteria": self.goal.get("criteria") or "",
                                   "summary": "лимит из %d подходов исчерпан, finish_goal не вызван" % rounds_limit})
                 break
             # предохранитель бесконечного режима: если модель несколько подходов подряд

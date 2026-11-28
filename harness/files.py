@@ -38,9 +38,14 @@ def _settings(cfg):
     return value if isinstance(value, dict) else {}
 
 
-def _root(cfg):
+def _root(cfg, local_root=None):
+    if local_root:
+        cand = os.path.realpath(os.path.expandvars(os.path.expanduser(str(local_root).strip())))
+        if not os.path.isdir(cand):
+            raise FilesError("Папка не найдена: %s" % cand, 404)
+        return cand
     configured = str(_settings(cfg).get("root") or "").strip()
-    fallback_work = os.path.join(config_mod.ROOT, "work")
+    fallback_work = os.path.join(os.path.dirname(os.path.abspath(config_mod.data_dir())), "work")
     ws_active = cfg.get("workspace") if cfg.get("workspace_enabled", True) else ""
     if not configured and not ws_active:
         os.makedirs(fallback_work, exist_ok=True)
@@ -78,8 +83,8 @@ def _protected_path(path):
     return any(_inside(path, item) for item in protected)
 
 
-def _safe_path(cfg, value, expect="any"):
-    root = _root(cfg)
+def _safe_path(cfg, value, expect="any", local_root=None):
+    root = _root(cfg, local_root=local_root)
     rel = _clean_rel(value)
     current = root
     parts = rel.split("/") if rel else []
@@ -274,13 +279,16 @@ def set_config(cfg, values):
     return desktop_pair_status(config_mod.load())
 
 
-def list_dir(cfg, value=""):
-    root, rel, target = _safe_path(cfg, value, expect="dir")
+def list_dir(cfg, value="", local_root=None):
+    root, rel, target = _safe_path(cfg, value, expect="dir", local_root=local_root)
     rows = []
     truncated = False
     with os.scandir(target) as entries:
         for entry in entries:
-            path = os.path.realpath(entry.path)
+            try:
+                path = os.path.realpath(entry.path)
+            except OSError:
+                continue
             if _protected_path(path):
                 continue
             try:
@@ -303,16 +311,19 @@ def list_dir(cfg, value=""):
     if len(rows) > MAX_LIST_ENTRIES:
         truncated = True
         rows = rows[:MAX_LIST_ENTRIES]
-    return {"ok": True, "root": root, "path": rel, "entries": rows, "truncated": truncated}
+    parent_root = os.path.dirname(root.rstrip("\\/")) if local_root else ""
+    if parent_root and os.path.normcase(parent_root) == os.path.normcase(root.rstrip("\\/")):
+        parent_root = ""
+    return {"ok": True, "root": root, "parent_root": parent_root, "path": rel, "entries": rows, "truncated": truncated}
 
 
-def _read_bytes(path):
-    if os.path.getsize(path) > MAX_TEXT_BYTES:
-        raise FilesError("Файл больше 1 МБ — мобильный редактор открывает только текстовые файлы", 413)
+def _read_bytes(path, max_bytes=MAX_TEXT_BYTES):
+    if os.path.getsize(path) > max_bytes:
+        raise FilesError("Файл больше %d МБ — редактор открывает только текстовые файлы разумного размера" % max(1, max_bytes // (1024 * 1024)), 413)
     with open(path, "rb") as fh:
-        data = fh.read(MAX_TEXT_BYTES + 1)
-    if len(data) > MAX_TEXT_BYTES:
-        raise FilesError("Файл больше 1 МБ", 413)
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise FilesError("Файл слишком большой", 413)
     if b"\x00" in data:
         raise FilesError("Это бинарный файл — он не открывается в текстовом редакторе")
     try:
@@ -321,34 +332,36 @@ def _read_bytes(path):
         raise FilesError("Файл не в кодировке UTF-8 — редактор не будет портить кодировку")
 
 
-def read_file(cfg, value):
-    root, rel, target = _safe_path(cfg, value, expect="file")
-    data, text = _read_bytes(target)
-    return {"ok": True, "root": root, "path": rel, "text": text, "size": len(data),
+def read_file(cfg, value, local_root=None):
+    cap = 4 * MAX_TEXT_BYTES if local_root else MAX_TEXT_BYTES
+    root, rel, target = _safe_path(cfg, value, expect="file", local_root=local_root)
+    data, text = _read_bytes(target, max_bytes=cap)
+    return {"ok": True, "root": root, "path": rel, "abs_path": target, "text": text, "size": len(data),
             "revision": hashlib.sha256(data).hexdigest(), "mtime": os.path.getmtime(target)}
 
 
-def save_file(cfg, value, text, revision):
+def save_file(cfg, value, text, revision, local_root=None):
     if not isinstance(text, str):
         raise FilesError("text должен быть строкой")
+    cap = 4 * MAX_TEXT_BYTES if local_root else MAX_TEXT_BYTES
     data = text.encode("utf-8")
-    if len(data) > MAX_TEXT_BYTES:
-        raise FilesError("Файл больше 1 МБ — сохрани его через проводник на ПК", 413)
+    if len(data) > cap:
+        raise FilesError("Файл слишком большой — сохрани его через проводник на ПК", 413)
     with _LOCK:
-        root, rel, target = _safe_path(cfg, value, expect="any")
+        root, rel, target = _safe_path(cfg, value, expect="any", local_root=local_root)
         exists = os.path.exists(target)
         if exists:
             if not os.path.isfile(target):
                 raise FilesError("Путь занят папкой")
-            current, _ = _read_bytes(target)
+            current, _ = _read_bytes(target, max_bytes=cap)
             current_revision = hashlib.sha256(current).hexdigest()
             if not revision or revision != current_revision:
                 raise FilesError("Файл изменился на ПК после открытия. Переоткрой его и перенеси свои правки.", 409)
         elif revision is not None:
-            raise FilesError("Файл больше не существует — переоткри список", 409)
+            raise FilesError("Файл больше не существует — переоткрой список", 409)
         parent = os.path.dirname(target)
         if not os.path.isdir(parent):
-            raise FilesError("Родительская папка не найдена", 404)
+            os.makedirs(parent, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".lh-files-", dir=parent)
         try:
             with os.fdopen(fd, "wb") as fh:
@@ -361,12 +374,12 @@ def save_file(cfg, value, text, revision):
         finally:
             if os.path.exists(tmp):
                 os.remove(tmp)
-    return read_file(cfg, rel)
+    return read_file(cfg, rel, local_root=local_root)
 
 
-def create_dir(cfg, value):
+def create_dir(cfg, value, local_root=None):
     """Create a subdirectory inside the configured editor root."""
-    root, rel, target = _safe_path(cfg, value, expect="any")
+    root, rel, target = _safe_path(cfg, value, expect="any", local_root=local_root)
     if not rel:
         raise FilesError("Укажите имя новой папки")
     if os.path.exists(target):
@@ -377,9 +390,24 @@ def create_dir(cfg, value):
     return {"ok": True, "root": root, "path": rel, "created": True}
 
 
-def delete_entry(cfg, value):
+def rename_entry(cfg, old_value, new_value, local_root=None):
+    """Rename or move an entry inside the configured editor root."""
+    root, old_rel, old_target = _safe_path(cfg, old_value, expect="any", local_root=local_root)
+    _, new_rel, new_target = _safe_path(cfg, new_value, expect="any", local_root=local_root)
+    if not old_rel or not new_rel:
+        raise FilesError("Укажите исходное и новое имя")
+    if not os.path.exists(old_target):
+        raise FilesError("Объект не найден: %s" % old_rel, 404)
+    if os.path.exists(new_target) and os.path.normcase(old_target) != os.path.normcase(new_target):
+        raise FilesError("Имя уже занято: %s" % new_rel, 409)
+    os.makedirs(os.path.dirname(new_target) or root, exist_ok=True)
+    os.replace(old_target, new_target)
+    return {"ok": True, "root": root, "old_path": old_rel, "path": new_rel}
+
+
+def delete_entry(cfg, value, local_root=None):
     """Delete a file or an empty directory inside the configured editor root."""
-    root, rel, target = _safe_path(cfg, value, expect="any")
+    root, rel, target = _safe_path(cfg, value, expect="any", local_root=local_root)
     if not rel:
         raise FilesError("Нельзя удалить корневую папку редактора", 403)
     if not os.path.exists(target):
@@ -393,9 +421,9 @@ def delete_entry(cfg, value):
     return {"ok": True, "deleted": rel, "type": "file"}
 
 
-def search_files(cfg, query, limit=60):
+def search_files(cfg, query, limit=60, local_root=None):
     """Fast filename & text search inside the editor root."""
-    root = _root(cfg)
+    root = _root(cfg, local_root=local_root)
     q = str(query or "").strip().lower()
     if not q:
         return {"ok": True, "root": root, "matches": []}

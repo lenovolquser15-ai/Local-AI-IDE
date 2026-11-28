@@ -83,7 +83,7 @@ class Run:
             event = dict(event)
             event["_i"] = len(self.events)
             self.events.append(event)
-            if event.get("type") in ("done", "stopped"):
+            if event.get("type") == "done":
                 self.finished = True
             self.cond.notify_all()
 
@@ -643,7 +643,10 @@ class Handler(BaseHTTPRequestHandler):
                 "tool_protocol": cfg.get("tool_protocol"),
                 "permissions": cfg.get("permissions", {"mode": "auto"}),
                 "max_steps": cfg.get("max_steps"),
-                "goal_rounds": cfg.get("goal_rounds"),
+                "goal_rounds": cfg.get("goal_rounds", 10),
+                "quiet_bg_mode": bool(cfg.get("quiet_bg_mode", False)),
+                "quiet_max_temp": as_int(cfg.get("quiet_max_temp", 68), 68, 45, 90),
+                "quiet_max_load": as_int(cfg.get("quiet_max_load", 40), 40, 10, 100),
                 "context_tokens": cfg.get("context_tokens"),
                 "lms_context_length": cfg.get("lms_context_length"),
                 "lms_gpu_offload": cfg.get("lms_gpu_offload", "max"),
@@ -886,8 +889,16 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/new":
             cfg = load()
             ws = session_mod.normalize_ws(query.get("workspace", [_active_workspace(cfg)])[0])
-            sid = session_mod.create("", workspace=ws)
-            _json_response(self, {"session": sid, "workspace": ws})
+            reuse_empty = query.get("reuse", ["0"])[0] == "1"
+            sid = None
+            if reuse_empty:
+                for row in session_mod.list_sessions(limit=10):
+                    if not row.get("has_messages") and row.get("untitled") and os.path.normcase(row.get("workspace") or "") == os.path.normcase(ws or ""):
+                        sid = row["id"]
+                        break
+            if not sid:
+                sid = session_mod.create("", workspace=ws)
+            _json_response(self, {"session": sid, "workspace": ws, "title": "Новый чат"})
             return
 
         if path == "/api/workspaces":
@@ -1009,8 +1020,9 @@ class Handler(BaseHTTPRequestHandler):
             if not files_mod.authorized(self.client_address[0], self.headers, cfg, write=False):
                 _json_response(self, {"ok": False, "error": "требуется код сопряжения редактора файлов"}, 401)
                 return
+            lroot = query.get("root", [""])[0] if files_mod.is_local(self.client_address[0]) else ""
             try:
-                _json_response(self, files_mod.list_dir(cfg, query.get("path", [""])[0]))
+                _json_response(self, files_mod.list_dir(cfg, query.get("path", [""])[0], local_root=lroot or None))
             except files_mod.FilesError as exc:
                 _json_response(self, {"ok": False, "error": str(exc)}, exc.status)
             return
@@ -1020,8 +1032,9 @@ class Handler(BaseHTTPRequestHandler):
             if not files_mod.authorized(self.client_address[0], self.headers, cfg, write=False):
                 _json_response(self, {"ok": False, "error": "требуется код сопряжения редактора файлов"}, 401)
                 return
+            lroot = query.get("root", [""])[0] if files_mod.is_local(self.client_address[0]) else ""
             try:
-                _json_response(self, files_mod.read_file(cfg, query.get("path", [""])[0]))
+                _json_response(self, files_mod.read_file(cfg, query.get("path", [""])[0], local_root=lroot or None))
             except files_mod.FilesError as exc:
                 _json_response(self, {"ok": False, "error": str(exc)}, exc.status)
             return
@@ -1031,8 +1044,9 @@ class Handler(BaseHTTPRequestHandler):
             if not files_mod.authorized(self.client_address[0], self.headers, cfg, write=False):
                 _json_response(self, {"ok": False, "error": "требуется код сопряжения редактора файлов"}, 401)
                 return
+            lroot = query.get("root", [""])[0] if files_mod.is_local(self.client_address[0]) else ""
             try:
-                _json_response(self, files_mod.search_files(cfg, query.get("q", [""])[0]))
+                _json_response(self, files_mod.search_files(cfg, query.get("q", [""])[0], local_root=lroot or None))
             except files_mod.FilesError as exc:
                 _json_response(self, {"ok": False, "error": str(exc)}, exc.status)
             return
@@ -1196,13 +1210,14 @@ class Handler(BaseHTTPRequestHandler):
             "/api/files/config": self.handle_files_config,
             "/api/files/save": self.handle_files_save,
             "/api/files/mkdir": self.handle_files_mkdir,
+            "/api/files/rename": self.handle_files_rename,
             "/api/files/delete": self.handle_files_delete,
         }
         if path == "/api/new":
             cfg = load()
             ws = session_mod.normalize_ws(body.get("workspace")) if "workspace" in body else _active_workspace(cfg)
             sid = session_mod.create(str(body.get("title") or ""), workspace=ws)
-            _json_response(self, {"session": sid, "workspace": ws})
+            _json_response(self, {"session": sid, "workspace": ws, "title": str(body.get("title") or "") or "Новый чат"})
             return
         if path == "/api/memory/add":
             _json_response(self, mem_mod.add_fact(body.get("text")))
@@ -1302,9 +1317,11 @@ class Handler(BaseHTTPRequestHandler):
         bridge = SseBridge(run)
         run.bridge = bridge
         agent = Agent(run_cfg, bridge, sid)
-        is_goal = body.get("mode") == "goal"
+        is_goal = body.get("mode") == "goal" or bool(body.get("continue_goal"))
         criteria = str(body.get("criteria") or "")
-        goal_objective = text
+        goal_objective = str(body.get("objective") or text)
+        continue_goal = bool(body.get("continue_goal"))
+        req_rounds = body.get("rounds")
         auto_goal_triggered = False
         if not is_goal:
             from .agent import detect_goal_intent
@@ -1319,7 +1336,17 @@ class Handler(BaseHTTPRequestHandler):
         def run_agent():
             if auto_goal_triggered:
                 bridge.emit({"type": "notice", "text": "🎯 Режим цели активирован автоматически по вашему сообщению."})
-            goal = {"objective": goal_objective, "criteria": criteria} if is_goal else None
+            if is_goal:
+                goal = {"objective": goal_objective, "criteria": criteria}
+                if req_rounds is not None and req_rounds != "":
+                    try:
+                        goal["rounds"] = int(req_rounds)
+                    except (TypeError, ValueError):
+                        pass
+                if continue_goal:
+                    goal["continue_from"] = True
+            else:
+                goal = None
             dashboard_mod.record_session()
             try:
                 agent.run(text, history=history, goal=goal, image=image, images=images)
@@ -1721,7 +1748,23 @@ class Handler(BaseHTTPRequestHandler):
                 if str(raw) != str(fixed):
                     warnings.append("max_tokens: %s → %d (допустимо 64–32768)" % (raw, fixed))
                 cfg["max_tokens"] = fixed
+            if "quiet_max_temp" in incoming:
+                cfg["quiet_max_temp"] = as_int(cfg.get("quiet_max_temp"), 68, 45, 90)
+            if "quiet_max_load" in incoming:
+                cfg["quiet_max_load"] = as_int(cfg.get("quiet_max_load"), 40, 10, 100)
+            if "goal_rounds" in incoming:
+                cfg["goal_rounds"] = as_int(cfg.get("goal_rounds"), 10, 0, 200)
             save(cfg)
+        if cfg.get("quiet_bg_mode") and (not old.get("quiet_bg_mode") or "quiet_max_load" in incoming):
+            try:
+                lms_mod.enforce_cpu_cap(as_int(cfg.get("quiet_max_load"), 40, 10, 100))
+            except Exception:
+                pass
+        elif not cfg.get("quiet_bg_mode") and old.get("quiet_bg_mode"):
+            try:
+                lms_mod.enforce_cpu_cap(as_int(cfg.get("lms_cpu_cap_pct"), 50, 10, 100))
+            except Exception:
+                pass
         lms_mod.invalidate()
         with _PROBE["lock"]:
             _PROBE["at"] = 0.0
@@ -2587,8 +2630,9 @@ class Handler(BaseHTTPRequestHandler):
         if not files_mod.authorized(self.client_address[0], self.headers, cfg, write=True):
             _json_response(self, {"ok": False, "error": "нет прав на запись или не пройдено сопряжение"}, 403)
             return
+        lroot = str(body.get("root") or "").strip() if files_mod.is_local(self.client_address[0]) else ""
         try:
-            res = files_mod.save_file(cfg, body.get("path", ""), body.get("text", ""), body.get("revision"))
+            res = files_mod.save_file(cfg, body.get("path", ""), body.get("text", ""), body.get("revision"), local_root=lroot or None)
             _json_response(self, res)
         except files_mod.FilesError as exc:
             _json_response(self, {"ok": False, "error": str(exc)}, exc.status)
@@ -2598,8 +2642,20 @@ class Handler(BaseHTTPRequestHandler):
         if not files_mod.authorized(self.client_address[0], self.headers, cfg, write=True):
             _json_response(self, {"ok": False, "error": "нет прав на создание папки"}, 403)
             return
+        lroot = str(body.get("root") or "").strip() if files_mod.is_local(self.client_address[0]) else ""
         try:
-            _json_response(self, files_mod.create_dir(cfg, body.get("path", "")))
+            _json_response(self, files_mod.create_dir(cfg, body.get("path", ""), local_root=lroot or None))
+        except files_mod.FilesError as exc:
+            _json_response(self, {"ok": False, "error": str(exc)}, exc.status)
+
+    def handle_files_rename(self, body):
+        cfg = load()
+        if not files_mod.authorized(self.client_address[0], self.headers, cfg, write=True):
+            _json_response(self, {"ok": False, "error": "нет прав на переименование"}, 403)
+            return
+        lroot = str(body.get("root") or "").strip() if files_mod.is_local(self.client_address[0]) else ""
+        try:
+            _json_response(self, files_mod.rename_entry(cfg, body.get("old_path", ""), body.get("new_path", ""), local_root=lroot or None))
         except files_mod.FilesError as exc:
             _json_response(self, {"ok": False, "error": str(exc)}, exc.status)
 
@@ -2608,8 +2664,9 @@ class Handler(BaseHTTPRequestHandler):
         if not files_mod.authorized(self.client_address[0], self.headers, cfg, write=True):
             _json_response(self, {"ok": False, "error": "нет прав на удаление"}, 403)
             return
+        lroot = str(body.get("root") or "").strip() if files_mod.is_local(self.client_address[0]) else ""
         try:
-            _json_response(self, files_mod.delete_entry(cfg, body.get("path", "")))
+            _json_response(self, files_mod.delete_entry(cfg, body.get("path", ""), local_root=lroot or None))
         except files_mod.FilesError as exc:
             _json_response(self, {"ok": False, "error": str(exc)}, exc.status)
 
