@@ -166,6 +166,34 @@
         "обучение",
         "авторский"
       ]
+    },
+    {
+      "id": "freellmapi",
+      "name": "freellmapi",
+      "version": "1.0",
+      "author": "LocalHarness Core Team (Авторский)",
+      "desc": "Авторский плагин бесплатных токенов на базе tashfeenahmed/freellmapi: агрегатор free-tier провайдеров (Groq, Cerebras, Gemini, OpenRouter :free, Mistral, GitHub Models, NVIDIA NIM, SambaNova, HuggingFace), авто-failover при 429 и встроенный локальный OpenAI-совместимый шлюз.",
+      "file": "freellmapi.py",
+      "tools": [
+        "freellmapi_status",
+        "freellmapi_providers",
+        "freellmapi_keys",
+        "freellmapi_chat",
+        "freellmapi_proxy",
+        "freellmapi_setup"
+      ],
+      "vt_status": "clean",
+      "vt_score": "0/72",
+      "sha256": "2658bd77672f9694ac1c776b9e14b081eda0bdf0ec64ab1aba72dcdd0371c8d7",
+      "tags": [
+        "бесплатные токены",
+        "freellmapi",
+        "groq",
+        "gemini",
+        "openrouter",
+        "failover",
+        "авторский"
+      ]
     }
   ]
 }

@@ -32,6 +32,7 @@ WORKSHOP_DIR = os.path.join(PLUGIN_DIR, "_workshop")
 _lock = threading.Lock()
 PLUGINS = {}
 REGISTRY = {}
+_MODULES = {}
 _scanned = False
 
 
@@ -85,8 +86,11 @@ def _load_file(path):
             permissions.PLUGIN_DANGEROUS.add(tool)
     raw_settings = getattr(module, "SETTINGS", None)
     settings_schema = raw_settings if isinstance(raw_settings, list) else []
+    plugin_name = getattr(module, "NAME", module_name)
+    _MODULES[module_name] = module
+    _MODULES[plugin_name] = module
     return {
-        "name": getattr(module, "NAME", module_name),
+        "name": plugin_name,
         "file": os.path.basename(path),
         "desc": getattr(module, "DESC", "") or (ast.get_docstring(ast.parse(open(path, "r", encoding="utf-8", errors="replace").read())) or "")[:240],
         "version": str(getattr(module, "VERSION", "") or ""),
@@ -109,6 +113,7 @@ def scan(force=False):
             REGISTRY.clear()
             permissions.PLUGIN_DANGEROUS.clear()
             PLUGINS.clear()
+            _MODULES.clear()
         os.makedirs(PLUGIN_DIR, exist_ok=True)
         for fname in sorted(os.listdir(PLUGIN_DIR)):
             if not fname.endswith(".py") or fname.startswith("_"):
@@ -999,6 +1004,21 @@ def call(name, cfg, args):
     except Exception as exc:
         return {"ok": False, "error": "плагин %s упал: %s: %s" % (item["module"], type(exc).__name__, exc)}
     return result if isinstance(result, dict) else {"ok": True, "result": result}
+
+
+def get_module(name):
+    """Return the loaded live module object for an enabled plugin, or None."""
+    scan()
+    key = str(name or "").strip()
+    if not key:
+        return None
+    for info in PLUGINS.values():
+        stem = os.path.splitext(info.get("file") or "")[0]
+        if key in (info.get("name"), stem):
+            if info.get("error") or not info.get("enabled", True):
+                return None
+            return _MODULES.get(key) or _MODULES.get(stem) or _MODULES.get(info.get("name"))
+    return None
 
 
 def status():

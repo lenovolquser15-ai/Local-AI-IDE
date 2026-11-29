@@ -937,6 +937,14 @@ class Handler(BaseHTTPRequestHandler):
             _json_response(self, plugins.get_plugin_settings(fname))
             return
 
+        if path == "/api/freellmapi/v1/models":
+            mod = plugins.get_module("freellmapi")
+            if not mod:
+                _json_response(self, {"error": {"message": "freellmapi plugin is not enabled"}}, 404)
+                return
+            _json_response(self, {"object": "list", "data": mod._available_proxy_models(load())})
+            return
+
         if path == "/api/plugins/download":
             fname = os.path.basename(query.get("file", [""])[0])
             code_path = os.path.join(plugins.PLUGIN_DIR, fname)
@@ -1231,6 +1239,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/plugins/reload":
             plugins.scan(force=True)
             _json_response(self, plugins.status())
+            return
+        if path == "/api/freellmapi/v1/chat/completions":
+            mod = plugins.get_module("freellmapi")
+            if not mod:
+                _json_response(self, {"error": {"message": "freellmapi plugin is not enabled"}}, 404)
+                return
+            routed = mod._route_chat_completion(load(), body, try_gateway=True)
+            if not routed.get("ok"):
+                _json_response(self, {"error": {"message": routed.get("error") or "FreeLLMAPI failover failed"}}, 502)
+                return
+            _json_response(self, routed["data"])
             return
         if path == "/api/provider/start":
             try:

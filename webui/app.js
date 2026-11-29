@@ -2264,13 +2264,22 @@ async function openPluginInteractiveModal(p) {
     setRes.schema.forEach((field) => {
       const row = node('label', 'tcfg-item');
       row.style.marginTop = '6px';
-      row.append(node('span', null, (field.label || field.key)));
+      const val = setRes.values && setRes.values[field.key] != null ? setRes.values[field.key] : (field.default != null ? field.default : '');
       const inp = document.createElement('input');
-      inp.className = 'field';
-      inp.type = field.type === 'number' ? 'number' : 'text';
-      inp.value = setRes.values && setRes.values[field.key] != null ? setRes.values[field.key] : (field.default != null ? field.default : '');
+      if (field.type === 'bool') {
+        row.className = 'check-pill';
+        inp.type = 'checkbox';
+        inp.checked = Boolean(val);
+        row.append(inp, node('span', null, (field.label || field.key)));
+      } else {
+        row.append(node('span', null, (field.label || field.key)));
+        inp.className = 'field';
+        inp.type = field.type === 'number' ? 'number' : (field.type === 'password' ? 'password' : 'text');
+        if (field.type === 'password') inp.autocomplete = 'new-password';
+        inp.value = val;
+        row.append(inp);
+      }
       inputs[field.key] = { el: inp, type: field.type };
-      row.append(inp);
       sBox.append(row);
     });
     const saveSBtn = node('button', 'primary small-btn', '💾 Сохранить настройки');
@@ -2279,7 +2288,9 @@ async function openPluginInteractiveModal(p) {
       const vals = {};
       Object.keys(inputs).forEach((k) => {
         const it = inputs[k];
-        vals[k] = it.type === 'number' ? Number(it.el.value) : it.el.value;
+        if (it.type === 'bool') vals[k] = Boolean(it.el.checked);
+        else if (it.type === 'number') vals[k] = Number(it.el.value);
+        else vals[k] = it.el.value;
       });
       const r = await api('/api/plugins/settings', { file: p.file, values: vals });
       pushNotice(r && r.ok ? 'Настройки плагина сохранены' : ((r && r.error) || 'Ошибка'), r && r.ok ? 'ok' : 'bad');
