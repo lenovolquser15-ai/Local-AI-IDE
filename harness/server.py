@@ -665,12 +665,31 @@ class Handler(BaseHTTPRequestHandler):
             lan_ip = get_lan_ip()
             port = int(cfg.get("port", 7788))
             sess_rows = session_mod.list_sessions()
+            fmod = _freellmapi_module()
+            freellm_summary = None
+            if fmod is not None:
+                try:
+                    fl_models = [m.get("id") for m in fmod._available_proxy_models(cfg, include_live=False) if m.get("id")]
+                    fl_pool = fmod._load_pool()
+                    freellm_summary = {
+                        "enabled": True,
+                        "keys_count": len(fmod._collect_entries(cfg)),
+                        "models": fl_models,
+                        "selected_model": (cfg.get("model") if cfg.get("provider") == "freellmapi" else (cfg.get("provider_models") or {}).get("freellmapi")) or "auto",
+                        "last_route": fmod.get_last_route(),
+                        "usage": fl_pool.get("usage") or {},
+                        "usage_by_model": fmod._usage_by_model_rows(fl_pool.get("usage")),
+                    }
+                except Exception:
+                    freellm_summary = None
             _json_response(self, {
                 "version": LOCALHARNESS,
                 "uptime": int(time.time() - STARTED),
                 "provider": cfg["provider"],
                 "providers": {k: v["label"] for k, v in cfg["providers"].items()},
+                "provider_models": cfg.get("provider_models") or {},
                 "model": cfg.get("model"),
+                "freellmapi": freellm_summary,
                 "tool_profile": cfg.get("tool_profile"),
                 "tool_protocol": cfg.get("tool_protocol"),
                 "permissions": cfg.get("permissions", {"mode": "auto"}),
@@ -1007,6 +1026,27 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
 
+        if path == "/api/freellmapi/usage":
+            mod = _freellmapi_module()
+            if not mod:
+                _json_response(self, {"ok": False, "error": "freellmapi plugin is not enabled"}, 404)
+                return
+            st = mod._tool_status(load(), {})
+            _json_response(self, {
+                "ok": True,
+                "usage": st.get("usage") or {},
+                "models": st.get("usage_by_model") or [],
+                "keys_count": st.get("keys_count", 0),
+                "cooling_down_count": st.get("cooling_down_count", 0),
+                "keys": st.get("keys") or [],
+                "last_route": st.get("last_route") or {},
+                "router_url": st.get("router_url") or "",
+                "upstream_gateway": st.get("upstream_gateway") or {},
+                "providers": mod.PROVIDERS_CATALOG,
+                "strategies": list(mod.STRATEGIES),
+            })
+            return
+
         if path == "/api/plugins/download":
             fname = os.path.basename(query.get("file", [""])[0])
             code_path = os.path.join(plugins.PLUGIN_DIR, fname)
@@ -1332,10 +1372,20 @@ class Handler(BaseHTTPRequestHandler):
                 _json_response(self, {"ok": False, "error": "freellmapi plugin is not enabled"}, 404)
                 return
             res = mod._tool_keys(load(), body)
-            if res.get("ok") and str(body.get("action") or "").lower() in ("add", "remove"):
+            if res.get("ok") and str(body.get("action") or "").lower() in ("add", "remove", "import_env"):
                 with _PROBE["lock"]:
                     _PROBE["at"] = 0.0
             _json_response(self, res, 200 if res.get("ok") else 400)
+            return
+        if path == "/api/freellmapi/usage/reset":
+            mod = _freellmapi_module()
+            if not mod:
+                _json_response(self, {"ok": False, "error": "freellmapi plugin is not enabled"}, 404)
+                return
+            usage = mod._reset_usage()
+            with _PROBE["lock"]:
+                _PROBE["at"] = 0.0
+            _json_response(self, {"ok": True, "usage": usage, "models": []})
             return
         if path == "/api/provider/start":
             try:

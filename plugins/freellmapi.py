@@ -256,6 +256,7 @@ def _load_pool():
             "completion_tokens": 0,
             "total_tokens": 0,
             "by_provider": {},
+            "by_model": {},
         },
     }
     if not os.path.isfile(path):
@@ -283,32 +284,180 @@ def _save_pool(data):
     os.replace(tmp, path)
 
 
-def _record_usage(provider_id, prompt_tok, comp_tok, total_tok, failover=False, model_used=""):
+def _full_model_key(provider_id, model_name):
+    raw = str(model_name or "").strip()
+    pid = str(provider_id or "").strip().lower() or "unknown"
+    if not raw:
+        return f"{pid}/unknown"
+    prefix = raw.split("/", 1)[0].lower() if "/" in raw else ""
+    if prefix == pid or prefix in _CATALOG_BY_ID:
+        return raw
+    return f"{pid}/{raw}"
+
+
+def _infer_provider_from_key(api_key):
+    s = str(api_key or "").strip()
+    if s.startswith("gsk_"):
+        return "groq"
+    if s.startswith("csk-"):
+        return "cerebras"
+    if s.startswith("AIza"):
+        return "gemini"
+    if s.startswith("sk-or-"):
+        return "openrouter"
+    if s.startswith("nvapi-"):
+        return "nvidia"
+    if s.startswith("hf_"):
+        return "huggingface"
+    if s.startswith(("ghp_", "github_pat_")):
+        return "github"
+    return ""
+
+
+def _read_dotenv_env_vars():
+    """Read provider API keys from local .env files for out-of-the-box discovery."""
+    found = {}
+    candidates = [
+        os.path.join(config_mod.data_dir(), ".env"),
+        os.path.join(config_mod.app_root(), ".env"),
+        os.path.join(os.path.expanduser("~"), ".freellmapi", ".env"),
+    ]
+    for path in candidates:
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                for raw_line in fh:
+                    line = raw_line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    if line.startswith("export "):
+                        line = line[7:].strip()
+                    k, v = line.split("=", 1)
+                    k = k.strip()
+                    v = v.strip().strip('"').strip("'")
+                    if k and v and k not in found:
+                        found[k] = v
+        except Exception:
+            continue
+    return found
+
+
+def _record_usage(provider_id, prompt_tok, comp_tok, total_tok, failover=False, model_used="", latency_ms=0):
     with _LOCK:
         pool = _load_pool()
         u = pool["usage"]
+        pt = int(prompt_tok or 0)
+        ct = int(comp_tok or 0)
+        tt = int(total_tok or 0) or (pt + ct)
         u["requests"] = int(u.get("requests") or 0) + 1
         if failover:
             u["failovers"] = int(u.get("failovers") or 0) + 1
-        u["prompt_tokens"] = int(u.get("prompt_tokens") or 0) + int(prompt_tok or 0)
-        u["completion_tokens"] = int(u.get("completion_tokens") or 0) + int(comp_tok or 0)
-        u["total_tokens"] = int(u.get("total_tokens") or 0) + int(total_tok or 0)
+        u["prompt_tokens"] = int(u.get("prompt_tokens") or 0) + pt
+        u["completion_tokens"] = int(u.get("completion_tokens") or 0) + ct
+        u["total_tokens"] = int(u.get("total_tokens") or 0) + tt
+
         bp = u.setdefault("by_provider", {})
         cur = bp.setdefault(provider_id, {"requests": 0, "tokens": 0, "errors": 0})
         cur["requests"] += 1
-        cur["tokens"] += int(total_tok or 0)
+        cur["tokens"] += tt
         if model_used:
             cur["last_model"] = model_used
+
+        bm = u.setdefault("by_model", {})
+        mkey = _full_model_key(provider_id, model_used)
+        raw_m = mkey.split("/", 1)[1] if mkey.startswith(f"{provider_id}/") else (model_used or mkey)
+        meta = _CATALOG_BY_ID.get(provider_id) or {}
+        mrow = bm.setdefault(mkey, {
+            "model": mkey,
+            "raw_model": raw_m,
+            "provider": provider_id,
+            "provider_name": meta.get("name") or provider_id,
+            "requests": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "errors": 0,
+            "failovers": 0,
+            "last_used": 0,
+            "last_latency_ms": 0,
+        })
+        mrow["requests"] = int(mrow.get("requests") or 0) + 1
+        mrow["prompt_tokens"] = int(mrow.get("prompt_tokens") or 0) + pt
+        mrow["completion_tokens"] = int(mrow.get("completion_tokens") or 0) + ct
+        mrow["total_tokens"] = int(mrow.get("total_tokens") or 0) + tt
+        if failover:
+            mrow["failovers"] = int(mrow.get("failovers") or 0) + 1
+        mrow["last_used"] = int(time.time())
+        if latency_ms:
+            mrow["last_latency_ms"] = int(latency_ms)
         _save_pool(pool)
 
 
-def _record_error(provider_id):
+def _record_error(provider_id, model_used=""):
     with _LOCK:
         pool = _load_pool()
-        bp = pool["usage"].setdefault("by_provider", {})
+        u = pool["usage"]
+        bp = u.setdefault("by_provider", {})
         cur = bp.setdefault(provider_id, {"requests": 0, "tokens": 0, "errors": 0})
         cur["errors"] += 1
+        if model_used:
+            bm = u.setdefault("by_model", {})
+            mkey = _full_model_key(provider_id, model_used)
+            raw_m = mkey.split("/", 1)[1] if mkey.startswith(f"{provider_id}/") else model_used
+            meta = _CATALOG_BY_ID.get(provider_id) or {}
+            mrow = bm.setdefault(mkey, {
+                "model": mkey,
+                "raw_model": raw_m,
+                "provider": provider_id,
+                "provider_name": meta.get("name") or provider_id,
+                "requests": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "errors": 0,
+                "failovers": 0,
+                "last_used": int(time.time()),
+                "last_latency_ms": 0,
+            })
+            mrow["errors"] = int(mrow.get("errors") or 0) + 1
+            mrow["last_used"] = int(time.time())
         _save_pool(pool)
+
+
+def _reset_usage():
+    with _LOCK:
+        pool = _load_pool()
+        pool["usage"] = {
+            "requests": 0,
+            "failovers": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "by_provider": {},
+            "by_model": {},
+        }
+        _save_pool(pool)
+        return dict(pool["usage"])
+
+
+def _usage_by_model_rows(usage):
+    u = usage if isinstance(usage, dict) else {}
+    bm = u.get("by_model") or {}
+    grand_total = sum(int(v.get("total_tokens") or 0) for v in bm.values() if isinstance(v, dict))
+    rows = []
+    for k, v in bm.items():
+        if not isinstance(v, dict):
+            continue
+        tot = int(v.get("total_tokens") or 0)
+        reqs = int(v.get("requests") or 0)
+        row = dict(v)
+        row.setdefault("model", k)
+        row["share_pct"] = round((tot * 100.0 / grand_total), 1) if grand_total > 0 else 0.0
+        row["avg_tokens"] = round(tot / reqs, 1) if reqs > 0 else 0.0
+        rows.append(row)
+    rows.sort(key=lambda r: (-int(r.get("total_tokens") or 0), -int(r.get("requests") or 0), -int(r.get("last_used") or 0)))
+    return rows
 
 
 def _collect_entries(cfg=None, provider_filter=""):
@@ -359,6 +508,7 @@ def _collect_entries(cfg=None, provider_filter=""):
             source="pool",
         )
 
+    dotenv_vars = _read_dotenv_env_vars()
     for prov in PROVIDERS_CATALOG:
         s_key = prov.get("setting_key")
         if s_key and ps.get(s_key):
@@ -367,6 +517,8 @@ def _collect_entries(cfg=None, provider_filter=""):
             val = os.environ.get(env_name)
             if val:
                 _add(prov["id"], val, priority=prov.get("priority"), source=f"env:{env_name}")
+            elif dotenv_vars.get(env_name):
+                _add(prov["id"], dotenv_vars[env_name], priority=prov.get("priority"), source=f"dotenv:{env_name}")
 
     entries.sort(key=lambda item: item["priority"])
     return entries
@@ -530,7 +682,9 @@ def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", tr
         gw_payload["model"] = req_model or (ps.get("default_strategy") or "auto")
         gw_payload["stream"] = False
         gw_payload.pop("stream_options", None)
+        t_gw = time.time()
         res = _call_openai_compat(gw["url"], gw.get("api_key") or "freellmapi", gw_payload)
+        gw_lat = max(1, int((time.time() - t_gw) * 1000))
         if res.get("ok"):
             data = res["data"]
             usage = data.get("usage") or {}
@@ -541,6 +695,7 @@ def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", tr
                 usage.get("completion_tokens", 0),
                 usage.get("total_tokens", 0),
                 model_used=m_used,
+                latency_ms=gw_lat,
             )
             route_info = {
                 "routed_via": "upstream_gateway",
@@ -563,8 +718,7 @@ def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", tr
             "no_keys": True,
             "error": (
                 "В пуле FreeLLMAPI нет ни одного бесплатного API-ключа. "
-                "Открой меню моделей → «🔑 Ключи FreeLLMAPI» (или Плагины → freellmapi → Настройки) "
-                "и добавь хотя бы один бесплатный ключ (Groq / Cerebras / Gemini / OpenRouter / Mistral)."
+                "Открой меню FreeLLMAPI (или вкладку «⚡ FreeLLMAPI») и добавь бесплатный ключ Groq, Cerebras, Gemini, OpenRouter или Mistral."
             ),
         }
 
@@ -592,12 +746,14 @@ def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", tr
         up_payload["stream"] = False
         up_payload.pop("stream_options", None)
 
+        t0 = time.time()
         res = _call_openai_compat(
             entry["base_url"],
             entry["api_key"],
             up_payload,
             extra_headers=entry.get("extra_headers"),
         )
+        lat_ms = max(1, int((time.time() - t0) * 1000))
         if res.get("ok"):
             data = res["data"]
             usage = data.get("usage") or {}
@@ -609,6 +765,7 @@ def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", tr
                 usage.get("total_tokens", 0),
                 failover=(idx > 0),
                 model_used=actual_model,
+                latency_ms=lat_ms,
             )
             route_info = {
                 "routed_via": "builtin_pool",
@@ -645,7 +802,7 @@ def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", tr
             continue
 
         errors.append(f"{entry['provider']}({model_id}) HTTP {status}: {err_msg[:140]}")
-        _record_error(entry["provider"])
+        _record_error(entry["provider"], model_used=model_id)
         cooldown = 60.0 if status == 429 else (180.0 if status in (401, 403) else 20.0)
         with _LOCK:
             _COOLDOWNS[entry["id"]] = time.time() + cooldown
@@ -709,20 +866,23 @@ def _available_proxy_models(cfg=None, include_live=False, force_refresh=False):
             if mid not in seen:
                 seen.add(mid)
                 models.append({"id": mid, "object": "model", "owned_by": entry["provider"]})
-        if include_live:
-            for live_m in _discover_entry_models(entry, force=force_refresh):
-                mid = f"{entry['provider']}/{live_m}" if not str(live_m).startswith(entry["provider"] + "/") else str(live_m)
-                if mid not in seen:
-                    seen.add(mid)
-                    models.append({"id": mid, "object": "model", "owned_by": entry["provider"]})
-    # Also include popular catalog presets even before keys are added so user sees what's supported
-    if not entries:
-        for p in PROVIDERS_CATALOG[:5]:
-            for m_name in (p.get("models") or {}).values():
-                mid = f"{p['id']}/{m_name}"
-                if mid not in seen:
-                    seen.add(mid)
-                    models.append({"id": mid, "object": "model", "owned_by": p["id"]})
+        live_list = (
+            _discover_entry_models(entry, force=force_refresh)
+            if include_live
+            else list((_MODEL_DISCOVER.get(entry["id"]) or {}).get("models") or [])
+        )
+        for live_m in live_list:
+            mid = f"{entry['provider']}/{live_m}" if not str(live_m).startswith(entry["provider"] + "/") else str(live_m)
+            if mid not in seen:
+                seen.add(mid)
+                models.append({"id": mid, "object": "model", "owned_by": entry["provider"]})
+    # Also include popular catalog presets so every supported provider's top models are browsable out-of-the-box
+    for p in PROVIDERS_CATALOG:
+        for m_name in (p.get("models") or {}).values():
+            mid = f"{p['id']}/{m_name}"
+            if mid not in seen:
+                seen.add(mid)
+                models.append({"id": mid, "object": "model", "owned_by": p["id"]})
     return models
 
 
@@ -851,9 +1011,12 @@ def _tool_status(cfg, args):
         }
         for e in entries
     ]
+    usage_obj = pool.get("usage") or {}
+    port = int((cfg if isinstance(cfg, dict) else config_mod.load()).get("port") or 7788)
     return {
         "ok": True,
         "repo": "https://github.com/tashfeenahmed/freellmapi",
+        "router_url": f"http://127.0.0.1:{port}/api/freellmapi/v1",
         "upstream_gateway": gw,
         "builtin_proxy": {
             "running": proxy_running,
@@ -870,7 +1033,8 @@ def _tool_status(cfg, args):
         "keys_count": len(entries),
         "cooling_down_count": cooling,
         "keys": keys_summary,
-        "usage": pool.get("usage") or {},
+        "usage": usage_obj,
+        "usage_by_model": _usage_by_model_rows(usage_obj),
         "last_route": get_last_route(),
         "strategies": list(STRATEGIES),
     }
@@ -902,6 +1066,44 @@ def _tool_providers(cfg, args):
     }
 
 
+_ENV_VAR_TO_PROVIDER = {}
+for _p in PROVIDERS_CATALOG:
+    for _ev in (_p.get("env_vars") or []):
+        _ENV_VAR_TO_PROVIDER[_ev.upper()] = _p["id"]
+
+
+def _upsert_pool_key(prov, api_key, base_url="", model="", label="", priority=None):
+    prov = str(prov or "").strip().lower()
+    api_key = str(api_key or "").strip()
+    if not prov or prov == "auto":
+        prov = _infer_provider_from_key(api_key)
+    meta = _CATALOG_BY_ID.get(prov)
+    resolved_base = str(base_url or (meta["base_url"] if meta else "")).strip().rstrip("/")
+    if not prov or not api_key:
+        return None, "Нужен API-ключ и провайдер (или узнаваемый префикс gsk_/csk-/AIza/sk-or-/nvapi-/hf_/ghp_)"
+    if not resolved_base:
+        return None, f"Неизвестный провайдер '{prov}': укажи base_url или выбери провайдера из списка"
+    with _LOCK:
+        pool = _load_pool()
+        kid = _key_id(prov, api_key)
+        pool["keys"] = [k for k in (pool.get("keys") or []) if _key_id(k.get("provider"), k.get("api_key")) != kid]
+        pool["keys"].append({
+            "id": kid,
+            "provider": prov,
+            "api_key": api_key,
+            "label": str(label or (meta["name"] if meta else prov)),
+            "base_url": resolved_base,
+            "model": str(model or "").strip(),
+            "priority": int(priority or (meta["priority"] if meta else 50)),
+            "enabled": True,
+            "added_at": int(time.time()),
+        })
+        _save_pool(pool)
+        _COOLDOWNS.pop(kid, None)
+        _MODEL_DISCOVER.pop(kid, None)
+    return {"id": kid, "provider": prov, "masked_key": _mask_key(api_key)}, None
+
+
 def _tool_keys(cfg, args):
     action = str(args.get("action") or "list").strip().lower()
     if action == "list":
@@ -920,37 +1122,57 @@ def _tool_keys(cfg, args):
         return {"ok": True, "count": len(rows), "keys": rows}
 
     if action == "add":
-        prov = str(args.get("provider") or "").strip().lower()
-        api_key = str(args.get("api_key") or "").strip()
-        if not prov or not api_key:
-            return {"ok": False, "error": "Нужны параметры provider (например groq/cerebras/gemini/openrouter/mistral) и api_key"}
-        meta = _CATALOG_BY_ID.get(prov)
-        base_url = str(args.get("base_url") or (meta["base_url"] if meta else "")).strip().rstrip("/")
-        if not base_url:
-            return {"ok": False, "error": f"Неизвестный провайдер '{prov}': укажи base_url или выбери из freellmapi_providers"}
-        with _LOCK:
-            pool = _load_pool()
-            kid = _key_id(prov, api_key)
-            pool["keys"] = [k for k in (pool.get("keys") or []) if _key_id(k.get("provider"), k.get("api_key")) != kid]
-            pool["keys"].append({
-                "id": kid,
-                "provider": prov,
-                "api_key": api_key,
-                "label": str(args.get("label") or (meta["name"] if meta else prov)),
-                "base_url": base_url,
-                "model": str(args.get("model") or "").strip(),
-                "priority": int(args.get("priority") or (meta["priority"] if meta else 50)),
-                "enabled": True,
-                "added_at": int(time.time()),
-            })
-            _save_pool(pool)
-            _COOLDOWNS.pop(kid, None)
-            _MODEL_DISCOVER.pop(kid, None)
+        item, err = _upsert_pool_key(
+            args.get("provider"),
+            args.get("api_key"),
+            base_url=args.get("base_url") or "",
+            model=args.get("model") or "",
+            label=args.get("label") or "",
+            priority=args.get("priority"),
+        )
+        if err:
+            return {"ok": False, "error": err}
         return {
             "ok": True,
-            "id": kid,
-            "provider": prov,
-            "masked_key": _mask_key(api_key),
+            **item,
+            "total_keys": len(_collect_entries(cfg)),
+        }
+
+    if action == "import_env":
+        raw_text = str(args.get("text") or "").strip()
+        if not raw_text:
+            return {"ok": False, "error": "Вставьте строки формата GROQ_API_KEY=... или по одному ключу в строке"}
+        added = []
+        skipped = 0
+        for raw_line in raw_text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            prov_hint = ""
+            key_val = line
+            if "=" in line:
+                kpart, vpart = line.split("=", 1)
+                kpart = kpart.strip().upper()
+                key_val = vpart.strip().strip('"').strip("'")
+                prov_hint = _ENV_VAR_TO_PROVIDER.get(kpart, "")
+                if not prov_hint and kpart.endswith("_API_KEY"):
+                    cand = kpart[:-8].lower()
+                    if cand in _CATALOG_BY_ID:
+                        prov_hint = cand
+            item, _err = _upsert_pool_key(prov_hint, key_val)
+            if item:
+                added.append(item)
+            else:
+                skipped += 1
+        if not added:
+            return {"ok": False, "error": "Не удалось распознать ни одного API-ключа"}
+        return {
+            "ok": True,
+            "imported": len(added),
+            "skipped": skipped,
+            "added": added,
             "total_keys": len(_collect_entries(cfg)),
         }
 

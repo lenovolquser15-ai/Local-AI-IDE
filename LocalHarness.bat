@@ -1,9 +1,9 @@
 @echo off
 chcp 65001 >nul
 setlocal EnableExtensions
-title LocalHarness v1.0.8.2 (Vulkan GPU + CPU Guard + Workspaces)
+title LocalHarness v1.0.8.2 (FreeLLMAPI + Vulkan GPU + Workspaces)
 
-set "ROOT=C:\LocalHarness"
+for %%I in ("%~dp0.") do set "ROOT=%%~fI"
 set "PORT=7788"
 set "URL=http://127.0.0.1:7788"
 
@@ -29,8 +29,10 @@ if %errorlevel%==0 (
 rem Restart any old Python server holding port 7788 so fresh code is loaded
 powershell -NoProfile -NonInteractive -Command "$conn = Get-NetTCPConnection -LocalPort 7788 -State Listen -ErrorAction SilentlyContinue; if ($conn) { foreach ($p in ($conn.OwningProcess | Select-Object -Unique)) { if ($p -gt 4) { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue } }; Start-Sleep -Milliseconds 700 }" >nul 2>&1
 
-set "PY=%LOCALAPPDATA%\Programs\Python\Python310\python.exe"
-if not exist "%PY%" (
+set "PY="
+if exist "%ROOT%\.venv\Scripts\python.exe" set "PY=%ROOT%\.venv\Scripts\python.exe"
+if not defined PY if exist "%LOCALAPPDATA%\Programs\Python\Python310\python.exe" set "PY=%LOCALAPPDATA%\Programs\Python\Python310\python.exe"
+if not defined PY (
     for /f "delims=" %%I in ('where python 2^>nul') do (
         set "PY=%%I"
         goto :found_py
@@ -39,9 +41,16 @@ if not exist "%PY%" (
 :found_py
 
 if not exist "%PY%" (
-    echo [ERROR] Python 3.10+ not found! Install Python or check PATH.
+    echo [ERROR] Python 3.10+ not found! Install Python 3.10+ from python.org or check PATH.
     pause
     exit /b 1
+)
+
+rem Out-of-the-box dependency check on fresh clone/download
+"%PY%" -c "import requests, psutil, dns" >nul 2>&1
+if errorlevel 1 (
+    echo [LocalHarness] Installing dependencies from requirements.txt...
+    "%PY%" -m pip install -r "%ROOT%\requirements.txt"
 )
 
 set "PYTHONUTF8=1"

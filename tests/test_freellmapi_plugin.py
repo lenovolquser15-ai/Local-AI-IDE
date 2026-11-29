@@ -383,6 +383,36 @@ def test_freellmapi_server_endpoints_and_provider_switching(isolated_freellmapi_
         r2 = requests.post(f"{base}/api/config", json={"config": {"provider": "lmstudio"}}, timeout=5).json()
         assert r2["config"]["provider"] == "lmstudio"
         assert r2["config"]["model"] == "qwen3.5-4b"
+
+        # Usage endpoint exposes per-model counters and share percentages
+        u_resp = requests.get(f"{base}/api/freellmapi/usage", timeout=5).json()
+        assert u_resp["ok"] is True
+        assert any(m["provider"] == "groq" and m["total_tokens"] == 8 and m["requests"] == 1 for m in u_resp["models"])
+
+        # State exposes freellmapi summary even when active provider is lmstudio (for adjacent menu)
+        st_resp = requests.get(f"{base}/api/state", timeout=5).json()
+        assert st_resp["provider"] == "lmstudio"
+        assert st_resp["freellmapi"]["enabled"] is True
+        assert "auto" in st_resp["freellmapi"]["models"]
+
+        # Usage reset clears per-model statistics
+        rst = requests.post(f"{base}/api/freellmapi/usage/reset", json={}, timeout=5).json()
+        assert rst["ok"] is True and rst["models"] == []
+
+        # Out-of-the-box prefix detection + .env batch import + data/.env discovery
+        imp = requests.post(
+            f"{base}/api/freellmapi/keys",
+            json={"action": "import_env", "text": "GEMINI_API_KEY=AIzaSyTestEnv123\nskr_ignored=1\nsk-or-testopenrouterkey\n"},
+            timeout=5,
+        ).json()
+        assert imp["ok"] is True and imp["imported"] == 2
+        provs_added = {x["provider"] for x in imp["added"]}
+        assert provs_added == {"gemini", "openrouter"}
+
+        dotenv_path = isolated_freellmapi_env["data_dir"] / ".env"
+        dotenv_path.write_text("CEREBRAS_API_KEY=csk-dotenv-key-999\n", encoding="utf-8")
+        listed = requests.post(f"{base}/api/freellmapi/keys", json={"action": "list"}, timeout=5).json()
+        assert any(k["provider"] == "cerebras" and str(k["source"]).startswith("dotenv:") for k in listed["keys"])
     finally:
         srv.shutdown()
         srv.server_close()

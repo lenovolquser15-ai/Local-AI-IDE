@@ -128,6 +128,7 @@
       <button class="view-tab" id="tabFiles" data-view="files">📁 Файлы</button>
       <button class="view-tab" id="tabPlugins" data-view="plugins">Плагины</button>
       <button class="view-tab" id="tabLM" data-view="lm">LM Studio</button>
+      <button class="view-tab" id="tabFreeLLM" data-view="freellmapi">⚡ FreeLLMAPI</button>
       <button class="view-tab" id="tabDashboard" data-view="dashboard">Дашборд</button>
       <button class="view-tab" id="tabCluster" data-view="cluster">Кластер</button>
       <button class="view-tab" id="tabSchedule" data-view="schedule">Расписание</button>
@@ -453,6 +454,149 @@
               <div class="page-sub">Добавляется к базовым правилам LocalHarness и инструментам.</div>
             </div>
           </section>
+        </div>
+      </div>
+    </section>
+
+    <section id="viewFreeLLM" class="pageview" hidden>
+      <div class="page-inner dash-page freellm-page">
+        <div class="page-head">
+          <div class="page-head-text">
+            <div class="page-title">⚡ FreeLLMAPI — Бесплатные токены и использование моделей</div>
+            <div class="page-sub" id="flRouterMeta">встроенный роутер: http://127.0.0.1:7788/api/freellmapi/v1</div>
+          </div>
+          <span class="grow"></span>
+          <div class="page-head-tools">
+            <button id="flUseInChatBtn" class="primary small-btn" type="button">💬 Использовать в чате</button>
+            <button id="flResetUsageBtn" class="ghost small-btn" type="button" title="Обнулить счётчики токенов и запросов">↺ Сбросить статистику</button>
+            <button id="flRefreshBtn" class="ghost" type="button">Обновить</button>
+          </div>
+        </div>
+
+        <div class="dash-summary-row" id="flSummaryCards">
+          <div class="dash-card">
+            <div class="dash-card-title">Всего токенов</div>
+            <div class="dash-card-val" id="flSumTokens">0</div>
+            <div class="dash-card-sub" id="flSumTokensSub">вход: 0 · выход: 0</div>
+          </div>
+          <div class="dash-card">
+            <div class="dash-card-title">Запросы и Failover</div>
+            <div class="dash-card-val" id="flSumReqs">0</div>
+            <div class="dash-card-sub" id="flSumReqsSub">переключений 429: 0</div>
+          </div>
+          <div class="dash-card">
+            <div class="dash-card-title">Пул ключей</div>
+            <div class="dash-card-val" id="flSumKeys">0</div>
+            <div class="dash-card-sub" id="flSumKeysSub">на паузе (429): 0</div>
+          </div>
+          <div class="dash-card">
+            <div class="dash-card-title">Последний маршрут</div>
+            <div class="dash-card-val fl-route-val" id="flSumRoute">—</div>
+            <div class="dash-card-sub" id="flSumRouteSub">стратегия: auto</div>
+          </div>
+        </div>
+
+        <div class="fl-grid-two">
+          <div class="settings-block fl-panel">
+            <div class="fl-panel-head">
+              <div>
+                <div class="plate-title">📊 Использование по каждой модели</div>
+                <div class="page-sub">Токены, запросы, сбои и доля каждой модели. Кликните модель, чтобы выбрать её для чата.</div>
+              </div>
+            </div>
+            <div class="fl-table-wrap">
+              <table class="fl-table">
+                <thead>
+                  <tr>
+                    <th>Модель</th>
+                    <th>Провайдер</th>
+                    <th>Запросы</th>
+                    <th>Вход / Выход</th>
+                    <th>Всего токенов</th>
+                    <th>Ошибки</th>
+                    <th>Последний раз</th>
+                  </tr>
+                </thead>
+                <tbody id="flUsageModelsBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="settings-block fl-panel">
+            <div class="plate-title">🌐 Сводка по провайдерам</div>
+            <div class="page-sub">Распределение трафика, ошибки и активные модели по провайдерам.</div>
+            <div class="fl-table-wrap">
+              <table class="fl-table">
+                <thead>
+                  <tr>
+                    <th>Провайдер</th>
+                    <th>Запросы</th>
+                    <th>Токены</th>
+                    <th>Ошибки</th>
+                    <th>Последняя модель</th>
+                  </tr>
+                </thead>
+                <tbody id="flUsageProvidersBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-block fl-panel">
+          <div class="fl-panel-head">
+            <div>
+              <div class="plate-title">🧠 Выбор модели и авто-стратегии для чата</div>
+              <div class="page-sub">В режиме <code>auto*</code> плагин сам ротирует провайдеров и подбирает лучшую модель. Вы также можете выбрать любую конкретную модель.</div>
+            </div>
+            <span class="grow"></span>
+            <button id="flPageLiveModelsBtn" class="ghost small-btn" type="button">🔄 Запросить живые модели</button>
+          </div>
+          <div class="mm-free-strats" id="flPageStrats"></div>
+          <div class="fl-custom-row">
+            <input id="flPageModelSearch" class="field" type="search" placeholder="Фильтр моделей (groq, qwen, gemini, llama…)">
+            <input id="flPageCustomModel" class="field grow" type="text" placeholder="Или введите любую модель, напр. groq/llama-3.3-70b-versatile">
+            <button id="flPageCustomUseBtn" class="primary small-btn" type="button">Выбрать в чат</button>
+          </div>
+          <div class="fl-models-grid" id="flPageModels"></div>
+        </div>
+
+        <div class="fl-grid-two">
+          <div class="settings-block fl-panel">
+            <div class="plate-title">🔑 API-ключи и быстрый импорт из коробки</div>
+            <div class="page-sub">Можно вставить один ключ (провайдер определится по префиксу <code>gsk_</code> / <code>csk-</code> / <code>AIza</code> / <code>sk-or-</code>) или сразу целый <code>.env</code>-список. Также автоматически подхватываются переменные окружения и файл <code>.env</code>.</div>
+            <div class="mm-free-keyrow">
+              <select id="flPageKeyProv" class="field">
+                <option value="auto">✨ Автоопределение по ключу</option>
+                <option value="groq">Groq (LPU, сверхбыстрый)</option>
+                <option value="cerebras">Cerebras (2000+ tok/s)</option>
+                <option value="gemini">Google Gemini (1M контекст)</option>
+                <option value="openrouter">OpenRouter (:free модели)</option>
+                <option value="mistral">Mistral AI</option>
+                <option value="github">GitHub Models</option>
+                <option value="nvidia">NVIDIA NIM</option>
+                <option value="sambanova">SambaNova</option>
+                <option value="huggingface">HuggingFace Router</option>
+              </select>
+              <a id="flPageKeySignup" class="mm-free-link" href="https://console.groq.com/keys" target="_blank" rel="noopener">Получить бесплатный ключ ↗</a>
+            </div>
+            <div class="mm-free-keyrow">
+              <input id="flPageKeyInput" class="field grow" type="password" placeholder="Вставьте API-ключ…" autocomplete="off">
+              <button id="flPageKeySaveBtn" class="primary small-btn" type="button">Добавить</button>
+              <button id="flPageKeyTestBtn" class="ghost small-btn" type="button">Тест всех</button>
+            </div>
+            <details class="fl-env-details">
+              <summary>📥 Пакетный импорт ключей (вставьте содержимое .env или несколько ключей)</summary>
+              <textarea id="flBatchEnvInput" class="settings-text fl-env-box" rows="4" placeholder="GROQ_API_KEY=gsk_...&#10;GEMINI_API_KEY=AIza...&#10;OPENROUTER_API_KEY=sk-or-..."></textarea>
+              <button id="flBatchEnvBtn" class="ghost small-btn" type="button">Импортировать все ключи</button>
+            </details>
+            <div id="flPageKeyList" class="mm-free-keylist fl-page-keylist"></div>
+          </div>
+
+          <div class="settings-block fl-panel">
+            <div class="plate-title">🆓 Бесплатные провайдеры (из коробки)</div>
+            <div class="page-sub">Регистрация занимает ~30 секунд и не требует банковской карты на стартовых тирах.</div>
+            <div id="flCatalogGrid" class="fl-catalog-grid"></div>
+          </div>
         </div>
       </div>
     </section>
@@ -1045,14 +1189,24 @@
         <div class="attach-strip" id="attachStrip" hidden></div>
         <textarea id="input" rows="2" placeholder="Что сделать на компе? Напиши «поставь цель: …» для режима цели · Enter — отправить"></textarea>
         <div class="composer-row">
-          <button id="modelChip" class="model-chip" type="button" aria-haspopup="dialog" aria-expanded="false" title="Модель и режим">
-            <span class="model-chip-dot" id="modelChipDot"></span>
-            <span class="model-chip-text">
-              <span class="model-chip-prov" id="modelChipProv">LM Studio</span>
-              <span class="model-chip-name" id="modelChipName">модель</span>
-            </span>
-            <svg class="model-chip-caret" viewBox="0 0 10 6" aria-hidden="true"><path d="M1 1l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          </button>
+          <div class="composer-chips">
+            <button id="modelChip" class="model-chip" type="button" aria-haspopup="dialog" aria-expanded="false" title="Модель и режим">
+              <span class="model-chip-dot" id="modelChipDot"></span>
+              <span class="model-chip-text">
+                <span class="model-chip-prov" id="modelChipProv">LM Studio</span>
+                <span class="model-chip-name" id="modelChipName">модель</span>
+              </span>
+              <svg class="model-chip-caret" viewBox="0 0 10 6" aria-hidden="true"><path d="M1 1l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button id="freeModelChip" class="model-chip free-model-chip" type="button" aria-haspopup="dialog" aria-expanded="false" title="Бесплатные модели FreeLLMAPI: auto, auto:coder и все провайдеры">
+              <span class="model-chip-dot" id="freeChipDot"></span>
+              <span class="model-chip-text">
+                <span class="model-chip-prov">⚡ FreeLLMAPI</span>
+                <span class="model-chip-name" id="freeChipName">auto</span>
+              </span>
+              <svg class="model-chip-caret" viewBox="0 0 10 6" aria-hidden="true"><path d="M1 1l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+          </div>
           <div class="composer-actions">
             <span class="hint" id="modeHint"></span>
             <button id="voiceTtsBtn" class="composer-icon" type="button" title="Озвучка ответов модели (TTS)" aria-pressed="false">🔊</button>
@@ -1165,6 +1319,27 @@
         <input type="text" id="goalCriteria" placeholder="критерий готовности" hidden>
         <select id="provider" class="compact" aria-label="Провайдер" hidden></select>
         <select id="model" class="compact wide" aria-label="Модель" hidden></select>
+    </div>
+    <div id="freeModelMenu" class="model-menu free-model-menu" role="dialog" aria-label="Модели FreeLLMAPI" aria-hidden="true">
+      <div class="mm-grab" aria-hidden="true"></div>
+      <div class="mm-head">
+        <div>
+          <div class="mm-kicker">Плагин бесплатных токенов</div>
+          <div class="mm-title">⚡ FreeLLMAPI</div>
+        </div>
+        <button id="fmmKeysBadge" class="mm-free-badge" type="button" title="Открыть управление ключами и статистику">🔑 0</button>
+        <span class="grow"></span>
+        <button id="fmmOpenTabBtn" class="ghost small-btn mm-loader-btn" type="button" title="Открыть вкладку FreeLLMAPI со статистикой каждой модели">📊 Использование</button>
+        <button id="freeModelMenuClose" class="icon" type="button" title="Закрыть">✕</button>
+      </div>
+      <div class="mm-free-strats" id="fmmStrats"></div>
+      <div class="mm-free-custom">
+        <input id="fmmSearch" class="compact" type="text" placeholder="Поиск или своя модель (напр. groq/llama-3.3-70b-versatile)">
+        <button id="fmmUseCustomBtn" class="ghost small-btn mm-loader-btn" type="button">Выбрать</button>
+        <button id="fmmRefreshBtn" class="ghost small-btn mm-loader-btn" type="button" title="Запросить живые модели с API провайдеров">🔄</button>
+      </div>
+      <div class="mm-models" id="fmmModels"></div>
+      <div class="fmm-foot" id="fmmFoot"></div>
     </div>
   </main>
 

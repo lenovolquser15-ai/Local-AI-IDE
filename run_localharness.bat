@@ -1,4 +1,8 @@
 @echo off
-cd /d C:\LocalHarness
-python -m harness serve
+cd /d "%~dp0"
+if exist ".venv\Scripts\python.exe" (
+    ".venv\Scripts\python.exe" -m harness serve
+) else (
+    python -m harness serve
+)
 pause

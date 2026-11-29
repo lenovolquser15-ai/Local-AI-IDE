@@ -3298,6 +3298,196 @@ html[data-theme="light"] .cbench-cnt {
   border-color: rgba(248, 113, 113, .5);
 }
 
+/* Adjacent FreeLLMAPI Chip & Dedicated Page */
+.composer-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.free-model-chip {
+  border-color: rgba(34, 197, 94, .32);
+  background: rgba(34, 197, 94, .06);
+}
+.free-model-chip.is-active {
+  border-color: rgba(86, 134, 254, .65);
+  background: rgba(86, 134, 254, .14);
+  color: var(--text-1);
+}
+.free-model-chip .model-chip-dot.warn {
+  background: #f59e0b;
+  box-shadow: 0 0 8px rgba(245, 158, 11, .55);
+}
+.fmm-foot {
+  font-size: 11px;
+  color: var(--text-3);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--l1);
+}
+.freellm-page .fl-grid-two {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 14px;
+  margin-top: 14px;
+}
+.fl-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.fl-panel-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.fl-route-val {
+  font-size: 15px !important;
+  word-break: break-word;
+}
+.fl-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--l1);
+  border-radius: var(--r-sm);
+}
+.fl-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.fl-table th,
+.fl-table td {
+  padding: 7px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--l1);
+  white-space: nowrap;
+}
+.fl-table th {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  color: var(--text-3);
+  background: rgba(255, 255, 255, .02);
+}
+.fl-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+.fl-model-link {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: var(--accent-soft);
+  font: inherit;
+  font-family: var(--mono);
+  cursor: pointer;
+  text-align: left;
+}
+.fl-model-link:hover {
+  text-decoration: underline;
+}
+.fl-bar-track {
+  width: 90px;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .08);
+  overflow: hidden;
+  display: inline-block;
+  vertical-align: middle;
+  margin-left: 6px;
+}
+.fl-bar-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--ok), var(--accent));
+}
+.fl-custom-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.fl-models-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.fl-model-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 9px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--l1);
+  background: var(--layer-1);
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+.fl-model-card:hover,
+.fl-model-card.on {
+  border-color: var(--accent);
+  color: var(--text-1);
+  background: rgba(86, 134, 254, .12);
+}
+.fl-env-details {
+  font-size: 12px;
+  color: var(--text-3);
+}
+.fl-env-details summary {
+  cursor: pointer;
+  margin-bottom: 6px;
+}
+.fl-env-box {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  margin-bottom: 6px;
+}
+.fl-page-keylist {
+  max-height: 170px;
+}
+.fl-catalog-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(215px, 1fr));
+  gap: 8px;
+}
+.fl-prov-card {
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--l1);
+  background: var(--layer-1);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+}
+.fl-prov-card.configured {
+  border-color: rgba(34, 197, 94, .45);
+}
+.fl-prov-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+.fl-prov-note {
+  color: var(--text-3);
+  line-height: 1.35;
+}
+@media (max-width: 768px) {
+  .composer-chips { flex: 1 1 auto; }
+  .composer-chips .model-chip { max-width: calc(50% - 3px); }
+}
+
 /* LM Studio Load Modal */
 .lms-load-modal {
   width: min(660px, 95vw);

@@ -1305,6 +1305,7 @@ function setView(name) {
   log.hidden = !chat;
   $('#viewPlugins').hidden = name !== 'plugins';
   $('#viewLM').hidden = name !== 'lm';
+  if ($('#viewFreeLLM')) $('#viewFreeLLM').hidden = name !== 'freellmapi';
   if ($('#viewDashboard')) $('#viewDashboard').hidden = name !== 'dashboard';
   if ($('#viewCluster')) $('#viewCluster').hidden = name !== 'cluster';
   if ($('#viewSchedule')) $('#viewSchedule').hidden = name !== 'schedule';
@@ -1322,6 +1323,7 @@ function setView(name) {
     if (currentPlugSubtab === 'workshop') refreshWorkshop();
   }
   if (name === 'lm') refreshLM();
+  if (name === 'freellmapi' && typeof refreshFreeLLMPage === 'function') refreshFreeLLMPage();
   if (name === 'dashboard') refreshDashboard();
   else if (typeof dashTimer !== 'undefined' && dashTimer) { clearTimeout(dashTimer); dashTimer = null; }
   if (name === 'cluster') refreshCluster();
@@ -1355,6 +1357,36 @@ function fillSelect(sel, pairs, current) {
     sel.appendChild(opt);
   });
   if (open) sel.focus();
+}
+
+const FREE_STRATEGIES = [
+  ['auto', 'авто', 'Автоподбор по задаче + failover'],
+  ['auto:coder', 'код', 'Упор на код и правку файлов'],
+  ['auto:smart', 'умная', 'Сильные рассуждающие модели'],
+  ['auto:fast', 'быстрая', 'Минимальная задержка (Groq/Cerebras)'],
+  ['auto:balanced', 'баланс', 'Ровный баланс скорости и качества'],
+];
+
+const FREE_PROV_SIGNUPS = {
+  auto: 'https://console.groq.com/keys',
+  groq: 'https://console.groq.com/keys',
+  cerebras: 'https://cloud.cerebras.ai/',
+  gemini: 'https://aistudio.google.com/apikey',
+  openrouter: 'https://openrouter.ai/settings/keys',
+  mistral: 'https://console.mistral.ai/api-keys/',
+  github: 'https://github.com/settings/tokens',
+  nvidia: 'https://build.nvidia.com/',
+  sambanova: 'https://cloud.sambanova.ai/apis',
+  huggingface: 'https://huggingface.co/settings/tokens',
+};
+
+async function selectFreeModel(modelId) {
+  const m = String(modelId || '').trim() || 'auto';
+  setModelMenu(false);
+  if (typeof setFreeModelMenu === 'function') setFreeModelMenu(false);
+  await api('/api/config', { config: { provider: 'freellmapi', model: m } });
+  await refreshState();
+  if (currentView === 'freellmapi' && typeof refreshFreeLLMPage === 'function') refreshFreeLLMPage();
 }
 
 function renderModelMenu(st) {
@@ -1464,22 +1496,14 @@ function renderModelMenu(st) {
 
       const stratsBox = $('#mmFreeStrats');
       if (stratsBox) {
-        const stratMeta = [
-          ['auto', 'авто', 'Автоподбор по задаче + failover'],
-          ['auto:coder', 'код', 'Упор на код и правку файлов'],
-          ['auto:smart', 'умная', 'Сильные рассуждающие модели'],
-          ['auto:fast', 'быстрая', 'Минимальная задержка (Groq/Cerebras)'],
-          ['auto:balanced', 'баланс', 'Ровный баланс скорости и качества'],
-        ];
         stratsBox.innerHTML = '';
-        stratMeta.forEach(([sid, slabel, stip]) => {
+        FREE_STRATEGIES.forEach(([sid, slabel, stip]) => {
           const sb = node('button', 'mm-free-pill' + (sid === currentModel ? ' on' : ''), esc(sid + ' · ' + slabel));
           sb.type = 'button';
           sb.title = stip;
           sb.onclick = async () => {
             $('#model').value = sid;
-            setModelMenu(false);
-            await patchConfig('model', sid);
+            await selectFreeModel(sid);
           };
           stratsBox.appendChild(sb);
         });
@@ -1493,8 +1517,7 @@ function renderModelMenu(st) {
       const applyCustomModel = async () => {
         const val = (customInp && customInp.value ? customInp.value.trim() : '');
         if (!val) return;
-        setModelMenu(false);
-        await patchConfig('model', val);
+        await selectFreeModel(val);
       };
       if (customBtn) customBtn.onclick = applyCustomModel;
       if (customInp) {
@@ -1516,23 +1539,12 @@ function renderModelMenu(st) {
       if (keyToggle) keyToggle.onclick = toggleKeys;
       if (keysChip) keysChip.onclick = toggleKeys;
 
-      const provSignups = {
-        groq: 'https://console.groq.com/keys',
-        cerebras: 'https://cloud.cerebras.ai/',
-        gemini: 'https://aistudio.google.com/apikey',
-        openrouter: 'https://openrouter.ai/settings/keys',
-        mistral: 'https://console.mistral.ai/api-keys/',
-        github: 'https://github.com/settings/tokens',
-        nvidia: 'https://build.nvidia.com/',
-        sambanova: 'https://cloud.sambanova.ai/apis',
-        huggingface: 'https://huggingface.co/settings/tokens',
-      };
       const kProvSel = $('#mmFreeKeyProv');
       const kSignup = $('#mmFreeKeySignup');
       if (kProvSel && kSignup) {
-        kSignup.href = provSignups[kProvSel.value] || 'https://console.groq.com/keys';
+        kSignup.href = FREE_PROV_SIGNUPS[kProvSel.value] || FREE_PROV_SIGNUPS.groq;
         kProvSel.onchange = () => {
-          kSignup.href = provSignups[kProvSel.value] || 'https://console.groq.com/keys';
+          kSignup.href = FREE_PROV_SIGNUPS[kProvSel.value] || FREE_PROV_SIGNUPS.groq;
         };
       }
 
@@ -1688,6 +1700,7 @@ function renderModelMenu(st) {
     });
     list.scrollTop = keepScroll;
   }
+  if (typeof renderFreeModelMenu === 'function') renderFreeModelMenu(st);
 }
 
 async function refreshState() {
@@ -3755,12 +3768,15 @@ $('#railBtn').onclick = () => {
 const mobileLayout = () => window.matchMedia('(max-width: 768px)').matches;
 const modelMenuEl = () => $('#modelMenu');
 const modelMenuOpen = () => !!modelMenuEl() && modelMenuEl().classList.contains('open');
+const freeModelMenuEl = () => $('#freeModelMenu');
+const freeModelMenuOpen = () => !!freeModelMenuEl() && freeModelMenuEl().classList.contains('open');
 function syncBackdrop() {
   const backdrop = $('#sideBackdrop');
   if (!backdrop) return;
   const open = mobileLayout() && (
     ($('#side') && $('#side').classList.contains('open')) ||
     modelMenuOpen() ||
+    freeModelMenuOpen() ||
     (settingsDrawer() && settingsDrawer().classList.contains('open'))
   );
   backdrop.hidden = !open;
@@ -3775,12 +3791,10 @@ function setSideDrawer(open) {
 if ($('#mobileMenuBtn')) $('#mobileMenuBtn').onclick = () => setSideDrawer(true);
 if ($('#sideCloseBtn')) $('#sideCloseBtn').onclick = () => setSideDrawer(false);
 
-function setModelMenu(open) {
-  const menu = modelMenuEl();
+function setPopoverMenu(menu, chip, open, widthCap) {
   if (!menu) return;
   menu.classList.toggle('open', open);
   menu.setAttribute('aria-hidden', open ? 'false' : 'true');
-  const chip = $('#modelChip');
   if (chip) chip.setAttribute('aria-expanded', open ? 'true' : 'false');
   if (open) {
     if (mobileLayout()) {
@@ -3790,7 +3804,7 @@ function setModelMenu(open) {
       menu.style.width = '';
     } else if (chip) {
       const cr = chip.getBoundingClientRect();
-      const width = Math.min(430, window.innerWidth - 32);
+      const width = Math.min(widthCap || 430, window.innerWidth - 32);
       const left = Math.min(Math.max(12, cr.left), window.innerWidth - width - 12);
       menu.style.width = width + 'px';
       menu.style.left = left + 'px';
@@ -3804,12 +3818,25 @@ function setModelMenu(open) {
     if (on) setTimeout(() => on.scrollIntoView({ block: 'nearest' }), 60);
   }
 }
+function setModelMenu(open) {
+  if (open && freeModelMenuOpen()) setFreeModelMenu(false);
+  setPopoverMenu(modelMenuEl(), $('#modelChip'), open, 430);
+}
+function setFreeModelMenu(open) {
+  if (open && modelMenuOpen()) setModelMenu(false);
+  setPopoverMenu(freeModelMenuEl(), $('#freeModelChip'), open, 430);
+}
 if ($('#modelChip')) $('#modelChip').onclick = () => setModelMenu(!modelMenuOpen());
 if ($('#modelMenuClose')) $('#modelMenuClose').onclick = () => setModelMenu(false);
+if ($('#freeModelChip')) $('#freeModelChip').onclick = () => setFreeModelMenu(!freeModelMenuOpen());
+if ($('#freeModelMenuClose')) $('#freeModelMenuClose').onclick = () => setFreeModelMenu(false);
 document.addEventListener('pointerdown', (e) => {
-  if (!modelMenuOpen()) return;
-  if (e.target.closest('#modelMenu, #modelChip')) return;
-  setModelMenu(false);
+  if (modelMenuOpen() && !e.target.closest('#modelMenu, #modelChip')) {
+    setModelMenu(false);
+  }
+  if (freeModelMenuOpen() && !e.target.closest('#freeModelMenu, #freeModelChip')) {
+    setFreeModelMenu(false);
+  }
 });
 
 const settingsDrawer = () => $('#settingsDrawer');
@@ -3832,6 +3859,7 @@ if ($('#sideBackdrop')) {
   $('#sideBackdrop').onclick = () => {
     setSideDrawer(false);
     setModelMenu(false);
+    setFreeModelMenu(false);
     setSettingsDrawer(false);
   };
 }
@@ -3840,10 +3868,14 @@ document.addEventListener('keydown', (e) => {
     setSettingsDrawer(false);
     setSideDrawer(false);
     setModelMenu(false);
+    setFreeModelMenu(false);
   }
 });
 window.addEventListener('resize', syncBackdrop);
-window.addEventListener('resize', () => { if (modelMenuOpen()) setModelMenu(false); });
+window.addEventListener('resize', () => {
+  if (modelMenuOpen()) setModelMenu(false);
+  if (freeModelMenuOpen()) setFreeModelMenu(false);
+});
 if (window.visualViewport) {
   window.visualViewport.addEventListener('resize', () => {
     if (currentView === 'chat' && log) log.scrollTop = log.scrollHeight;
@@ -8651,6 +8683,394 @@ function openWorkspaceModal(forSessionId) {
   });
 })();
 
+/* ---------- Adjacent FreeLLMAPI Chip Menu & Dedicated Usage Tab ---------- */
+function renderFreeModelMenu(st) {
+  const fl = (st && st.freellmapi) || null;
+  const chip = $('#freeModelChip');
+  const tabBtn = $('#tabFreeLLM');
+  const enabled = !!(fl && fl.enabled);
+  if (chip) chip.hidden = !enabled;
+  if (tabBtn) tabBtn.hidden = !enabled;
+  if (!enabled) return;
+
+  const isFreeActive = st.provider === 'freellmapi';
+  const curFreeModel = fl.selected_model || (isFreeActive ? st.model : '') || 'auto';
+  const keysCount = Number(fl.keys_count || 0);
+  const allModels = Array.isArray(fl.models) ? fl.models : ['auto', 'auto:coder', 'auto:smart', 'auto:fast', 'auto:balanced'];
+
+  if (chip) {
+    chip.classList.toggle('is-active', isFreeActive);
+    const dot = $('#freeChipDot');
+    if (dot) {
+      dot.classList.toggle('bad', false);
+      dot.classList.toggle('warn', keysCount === 0);
+    }
+    const nm = $('#freeChipName');
+    if (nm) nm.textContent = shortModel(curFreeModel);
+  }
+
+  const keysBadge = $('#fmmKeysBadge');
+  if (keysBadge) {
+    keysBadge.textContent = keysCount > 0 ? ('🔑 ' + keysCount) : '🔑 Нет ключей';
+    keysBadge.classList.toggle('bad', keysCount === 0);
+    keysBadge.onclick = () => { setFreeModelMenu(false); setView('freellmapi'); };
+  }
+  const openTabBtn = $('#fmmOpenTabBtn');
+  if (openTabBtn) {
+    openTabBtn.onclick = () => { setFreeModelMenu(false); setView('freellmapi'); };
+  }
+
+  const stratsBox = $('#fmmStrats');
+  if (stratsBox) {
+    stratsBox.innerHTML = '';
+    FREE_STRATEGIES.forEach(([sid, slabel, stip]) => {
+      const b = node('button', 'mm-free-pill' + (isFreeActive && curFreeModel === sid ? ' on' : ''), esc(sid + ' · ' + slabel));
+      b.type = 'button';
+      b.title = stip;
+      b.onclick = () => selectFreeModel(sid);
+      stratsBox.appendChild(b);
+    });
+  }
+
+  const searchInp = $('#fmmSearch');
+  const paintList = () => {
+    const box = $('#fmmModels');
+    if (!box) return;
+    const q = (searchInp && searchInp.value ? searchInp.value.trim().toLowerCase() : '');
+    const filtered = q ? allModels.filter((m) => String(m).toLowerCase().includes(q)) : allModels;
+    box.innerHTML = '';
+    if (!filtered.length) {
+      box.appendChild(node('div', 'mm-empty', 'Совпадений нет — нажмите «Выбрать», чтобы задать кастомную модель.'));
+      return;
+    }
+    filtered.forEach((m) => {
+      const on = isFreeActive && m === curFreeModel;
+      const provTag = String(m).includes('/') ? String(m).split('/', 1)[0] : (String(m).startsWith('auto') ? 'router' : '');
+      const b = node('button', 'mm-model' + (on ? ' on' : ''),
+        '<span class="mm-model-name">' + esc(shortModel(m)) + '</span>'
+        + (provTag ? '<span class="mm-state-pill disk">' + esc(provTag) + '</span>' : '')
+        + '<span class="mm-check">✓</span>');
+      b.type = 'button';
+      b.title = m;
+      b.onclick = () => selectFreeModel(m);
+      box.appendChild(b);
+    });
+  };
+  paintList();
+  if (searchInp) {
+    searchInp.oninput = paintList;
+    searchInp.onkeydown = (e) => {
+      if (e.key === 'Enter' && searchInp.value.trim()) {
+        e.preventDefault();
+        selectFreeModel(searchInp.value.trim());
+      }
+    };
+  }
+  const useCustomBtn = $('#fmmUseCustomBtn');
+  if (useCustomBtn) {
+    useCustomBtn.onclick = () => {
+      const v = (searchInp && searchInp.value ? searchInp.value.trim() : '');
+      if (v) selectFreeModel(v);
+    };
+  }
+  const refBtn = $('#fmmRefreshBtn');
+  if (refBtn) {
+    refBtn.onclick = async () => {
+      refBtn.disabled = true;
+      try {
+        await fetch('/api/freellmapi/models?refresh=1');
+        await refreshState();
+      } finally {
+        refBtn.disabled = false;
+      }
+    };
+  }
+
+  const foot = $('#fmmFoot');
+  if (foot) {
+    const totTok = Number((fl.usage && fl.usage.total_tokens) || 0);
+    const lr = fl.last_route || {};
+    const routeTxt = lr.raw_model ? ('Последняя: ' + (lr.provider_name || lr.provider || '') + ' / ' + lr.raw_model) : (keysCount > 0 ? 'Готов к работе' : 'Добавьте 1 бесплатный ключ');
+    foot.innerHTML = '<span>' + esc(routeTxt) + '</span><span>' + (totTok > 0 ? ('Токенов: ' + totTok.toLocaleString('ru-RU')) : 'auto + все модели') + '</span>';
+  }
+}
+
+function fmtRelTime(ts) {
+  const n = Number(ts || 0);
+  if (!n) return '—';
+  const diff = Math.max(0, Math.floor(Date.now() / 1000 - n));
+  if (diff < 60) return diff + 'с назад';
+  if (diff < 3600) return Math.floor(diff / 60) + 'м назад';
+  if (diff < 86400) return Math.floor(diff / 3600) + 'ч назад';
+  return new Date(n * 1000).toLocaleDateString('ru-RU');
+}
+
+let freePageCache = null;
+async function refreshFreeLLMPage() {
+  if (!$('#viewFreeLLM')) return;
+  try {
+    const [uRes, mRes] = await Promise.all([
+      api('/api/freellmapi/usage'),
+      api('/api/freellmapi/models'),
+    ]);
+    freePageCache = { usageData: uRes, modelsData: mRes };
+    renderFreeLLMPage(uRes, mRes);
+  } catch (err) {
+    pushNotice('FreeLLMAPI: ' + err.message, 'warn');
+  }
+}
+
+function renderFreeLLMPage(uData, mData) {
+  const usage = (uData && uData.usage) || {};
+  const perModels = (uData && uData.models) || [];
+  const byProv = usage.by_provider || {};
+  const lr = (uData && uData.last_route) || {};
+  const st = stateCache || {};
+  const activeModel = st.provider === 'freellmapi' ? (st.model || 'auto') : ((st.provider_models && st.provider_models.freellmapi) || 'auto');
+
+  const meta = $('#flRouterMeta');
+  if (meta) {
+    const gw = (uData && uData.upstream_gateway) || {};
+    meta.textContent = 'встроенный роутер: ' + (uData.router_url || 'http://127.0.0.1:7788/api/freellmapi/v1')
+      + (gw.alive ? (' · внешний Node-шлюз активен (' + gw.url + ')') : ' · работает в процессе без Node.js');
+  }
+  if ($('#flSumTokens')) $('#flSumTokens').textContent = Number(usage.total_tokens || 0).toLocaleString('ru-RU');
+  if ($('#flSumTokensSub')) {
+    $('#flSumTokensSub').textContent = 'вход: ' + Number(usage.prompt_tokens || 0).toLocaleString('ru-RU')
+      + ' · выход: ' + Number(usage.completion_tokens || 0).toLocaleString('ru-RU');
+  }
+  if ($('#flSumReqs')) $('#flSumReqs').textContent = Number(usage.requests || 0).toLocaleString('ru-RU');
+  if ($('#flSumReqsSub')) $('#flSumReqsSub').textContent = 'переключений 429: ' + Number(usage.failovers || 0);
+  if ($('#flSumKeys')) $('#flSumKeys').textContent = String(uData.keys_count || 0);
+  if ($('#flSumKeysSub')) $('#flSumKeysSub').textContent = 'на паузе (429): ' + String(uData.cooling_down_count || 0);
+  if ($('#flSumRoute')) $('#flSumRoute').textContent = lr.raw_model ? (lr.raw_model) : '—';
+  if ($('#flSumRouteSub')) {
+    $('#flSumRouteSub').textContent = lr.provider_name ? (lr.provider_name + ' · ' + (lr.strategy || 'auto')) : ('в чате: ' + activeModel);
+  }
+
+  const mBody = $('#flUsageModelsBody');
+  if (mBody) {
+    mBody.innerHTML = '';
+    if (!perModels.length) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = '<td colspan="7" class="page-sub">Пока нет запросов через FreeLLMAPI — выберите любую модель или «auto» ниже и отправьте сообщение в чат.</td>';
+      mBody.appendChild(tr);
+    } else {
+      perModels.forEach((row) => {
+        const tr = document.createElement('tr');
+        const lat = row.last_latency_ms ? (row.last_latency_ms + 'мс · ') : '';
+        tr.innerHTML =
+          '<td><button class="fl-model-link" type="button" title="Использовать эту модель в чате">' + esc(row.model || '') + '</button></td>'
+          + '<td>' + esc(row.provider_name || row.provider || '') + '</td>'
+          + '<td>' + Number(row.requests || 0).toLocaleString('ru-RU') + (row.failovers ? (' <span class="page-sub">(↻' + row.failovers + ')</span>') : '') + '</td>'
+          + '<td>' + Number(row.prompt_tokens || 0).toLocaleString('ru-RU') + ' / ' + Number(row.completion_tokens || 0).toLocaleString('ru-RU') + '</td>'
+          + '<td><strong>' + Number(row.total_tokens || 0).toLocaleString('ru-RU') + '</strong>'
+            + '<span class="fl-bar-track"><span class="fl-bar-fill" style="width:' + Math.min(100, Number(row.share_pct || 0)) + '%"></span></span>'
+            + ' <span class="page-sub">' + Number(row.share_pct || 0) + '%</span></td>'
+          + '<td>' + Number(row.errors || 0) + '</td>'
+          + '<td>' + esc(lat + fmtRelTime(row.last_used)) + '</td>';
+        tr.querySelector('.fl-model-link').onclick = async () => {
+          await selectFreeModel(row.model);
+          setView('chat');
+        };
+        mBody.appendChild(tr);
+      });
+    }
+  }
+
+  const pBody = $('#flUsageProvidersBody');
+  if (pBody) {
+    pBody.innerHTML = '';
+    const provEntries = Object.entries(byProv);
+    if (!provEntries.length) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = '<td colspan="5" class="page-sub">Статистика по провайдерам появится после первого запроса.</td>';
+      pBody.appendChild(tr);
+    } else {
+      provEntries.sort((a, b) => Number((b[1] || {}).tokens || 0) - Number((a[1] || {}).tokens || 0));
+      provEntries.forEach(([pid, stats]) => {
+        const tr = document.createElement('tr');
+        tr.innerHTML =
+          '<td><strong>' + esc(pid) + '</strong></td>'
+          + '<td>' + Number((stats || {}).requests || 0).toLocaleString('ru-RU') + '</td>'
+          + '<td>' + Number((stats || {}).tokens || 0).toLocaleString('ru-RU') + '</td>'
+          + '<td>' + Number((stats || {}).errors || 0) + '</td>'
+          + '<td class="monospace">' + esc((stats || {}).last_model || '—') + '</td>';
+        pBody.appendChild(tr);
+      });
+    }
+  }
+
+  const pStrats = $('#flPageStrats');
+  if (pStrats) {
+    pStrats.innerHTML = '';
+    FREE_STRATEGIES.forEach(([sid, slabel, stip]) => {
+      const b = node('button', 'mm-free-pill' + (activeModel === sid && st.provider === 'freellmapi' ? ' on' : ''), esc(sid + ' · ' + slabel));
+      b.type = 'button';
+      b.title = stip;
+      b.onclick = async () => { await selectFreeModel(sid); };
+      pStrats.appendChild(b);
+    });
+  }
+
+  const allModels = (mData && mData.models) || [];
+  const mSearch = $('#flPageModelSearch');
+  const paintPageModels = () => {
+    const grid = $('#flPageModels');
+    if (!grid) return;
+    const q = (mSearch && mSearch.value ? mSearch.value.trim().toLowerCase() : '');
+    const list = (q ? allModels.filter((m) => String(m).toLowerCase().includes(q)) : allModels).slice(0, 80);
+    grid.innerHTML = '';
+    list.forEach((m) => {
+      const on = st.provider === 'freellmapi' && activeModel === m;
+      const provTag = String(m).includes('/') ? String(m).split('/', 1)[0] : 'auto';
+      const card = node('button', 'fl-model-card' + (on ? ' on' : ''),
+        '<span class="monospace">' + esc(shortModel(m)) + '</span><span class="mm-state-pill disk">' + esc(provTag) + '</span>');
+      card.type = 'button';
+      card.title = 'Выбрать модель ' + m + ' и перейти в чат';
+      card.onclick = async () => {
+        await selectFreeModel(m);
+        setView('chat');
+      };
+      grid.appendChild(card);
+    });
+  };
+  paintPageModels();
+  if (mSearch) mSearch.oninput = paintPageModels;
+
+  const keyList = $('#flPageKeyList');
+  if (keyList) {
+    keyList.innerHTML = '';
+    (uData.keys || []).forEach((k) => {
+      const item = node('div', 'mm-free-keyitem',
+        '<span><strong>' + esc(k.provider) + '</strong> · ' + esc(k.masked_key || '') + ' <span class="page-sub">(' + esc(k.source || 'pool') + ')</span></span>'
+        + (k.cooling_down_sec > 0 ? '<span class="mm-state-pill disk">429 ' + k.cooling_down_sec + 'с</span>' : ''));
+      if (k.source === 'pool' && k.id) {
+        const delBtn = node('button', 'mm-free-del', '✕');
+        delBtn.type = 'button';
+        delBtn.onclick = async () => {
+          await api('/api/freellmapi/keys', { action: 'remove', id: k.id });
+          await refreshState();
+          await refreshFreeLLMPage();
+        };
+        item.appendChild(delBtn);
+      }
+      keyList.appendChild(item);
+    });
+  }
+
+  const catGrid = $('#flCatalogGrid');
+  if (catGrid) {
+    catGrid.innerHTML = '';
+    const activeProvs = new Set((uData.keys || []).map((k) => k.provider));
+    (uData.providers || []).forEach((p) => {
+      const isConf = activeProvs.has(p.id);
+      const card = node('div', 'fl-prov-card' + (isConf ? ' configured' : ''),
+        '<div class="fl-prov-head"><span>' + esc(p.name) + '</span>'
+        + (isConf ? '<span class="mm-state-pill loaded">● готов</span>' : '<a class="mm-free-link" href="' + esc(p.signup_url) + '" target="_blank" rel="noopener">ключ ↗</a>')
+        + '</div>'
+        + '<div class="fl-prov-note">' + esc(p.quota_note || '') + '</div>'
+        + '<div class="page-sub monospace">' + esc((p.models && (p.models.coder || p.models.balanced)) || '') + '</div>');
+      catGrid.appendChild(card);
+    });
+  }
+}
+
+$('#flRefreshBtn')?.addEventListener('click', () => refreshFreeLLMPage());
+$('#flUseInChatBtn')?.addEventListener('click', async () => {
+  const st = stateCache || {};
+  const target = (st.provider_models && st.provider_models.freellmapi) || 'auto';
+  await selectFreeModel(target);
+  setView('chat');
+});
+$('#flResetUsageBtn')?.addEventListener('click', async () => {
+  await api('/api/freellmapi/usage/reset', {});
+  pushNotice('Статистика использования FreeLLMAPI сброшена', 'ok');
+  await refreshState();
+  await refreshFreeLLMPage();
+});
+$('#flPageLiveModelsBtn')?.addEventListener('click', async () => {
+  const btn = $('#flPageLiveModelsBtn');
+  if (btn) btn.disabled = true;
+  try {
+    await fetch('/api/freellmapi/models?refresh=1');
+    await refreshState();
+    await refreshFreeLLMPage();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+$('#flPageCustomUseBtn')?.addEventListener('click', async () => {
+  const v = ($('#flPageCustomModel') && $('#flPageCustomModel').value.trim()) || '';
+  if (!v) return;
+  await selectFreeModel(v);
+  setView('chat');
+});
+$('#flPageCustomModel')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); $('#flPageCustomUseBtn')?.click(); }
+});
+$('#flPageKeyProv')?.addEventListener('change', (e) => {
+  const link = $('#flPageKeySignup');
+  if (link) link.href = FREE_PROV_SIGNUPS[e.target.value] || FREE_PROV_SIGNUPS.groq;
+});
+$('#flPageKeySaveBtn')?.addEventListener('click', async () => {
+  const prov = $('#flPageKeyProv') ? $('#flPageKeyProv').value : 'auto';
+  const inp = $('#flPageKeyInput');
+  const apiKey = inp ? inp.value.trim() : '';
+  if (!apiKey) return;
+  const res = await fetch('/api/freellmapi/keys', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'add', provider: prov, api_key: apiKey }),
+  }).then((r) => r.json());
+  if (!res.ok) {
+    pushNotice(res.error || 'Не удалось добавить ключ', 'bad');
+    return;
+  }
+  if (inp) inp.value = '';
+  pushNotice('Ключ ' + res.provider + ' добавлен!', 'ok');
+  await fetch('/api/freellmapi/models?refresh=1').catch(() => {});
+  await refreshState();
+  await refreshFreeLLMPage();
+});
+$('#flPageKeyTestBtn')?.addEventListener('click', async () => {
+  const btn = $('#flPageKeyTestBtn');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/freellmapi/keys', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'test' }),
+    }).then((r) => r.json());
+    if (!res.ok) pushNotice(res.error || 'Ошибка проверки ключей', 'warn');
+    else {
+      const txt = (res.results || []).map((x) => x.provider + ': ' + (x.alive ? ('OK (' + x.models_found + ' мод.)') : 'ошибка')).join(' · ');
+      pushNotice('Проверка ключей: ' + (txt || 'пусто'), 'ok');
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+$('#flBatchEnvBtn')?.addEventListener('click', async () => {
+  const box = $('#flBatchEnvInput');
+  const text = box ? box.value.trim() : '';
+  if (!text) return;
+  const res = await fetch('/api/freellmapi/keys', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'import_env', text }),
+  }).then((r) => r.json());
+  if (!res.ok) {
+    pushNotice(res.error || 'Не найдено валидных ключей', 'bad');
+    return;
+  }
+  if (box) box.value = '';
+  pushNotice('Импортировано ключей: ' + res.imported, 'ok');
+  await fetch('/api/freellmapi/models?refresh=1').catch(() => {});
+  await refreshState();
+  await refreshFreeLLMPage();
+});
+
 (async function boot() {
   if (localStorage.getItem('lh.rail') === '1') app.classList.add('rail');
   if (localStorage.getItem('lh.noright') === '1') app.classList.add('no-right');
@@ -8673,7 +9093,7 @@ function openWorkspaceModal(forSessionId) {
   }
   $('#input').focus();
   if (!st.provider_status || !st.provider_status.alive) {
-    pushNotice('локальный сервер моделей молчит — нажми «разбудить» на вкладке LM Studio или запусти LM Studio сам', 'warn');
+    pushNotice('локальный сервер моделей молчит — нажми «разбудить» на вкладке LM Studio или выбери ⚡ FreeLLMAPI рядом с полем ввода', 'warn');
   }
   setView(localStorage.getItem('lh.view') || 'chat');
 })();
