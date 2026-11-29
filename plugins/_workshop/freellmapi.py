@@ -842,10 +842,11 @@ def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", tr
     }
 
 
-def _discover_entry_models(entry, force=False, timeout=4.0):
+def _discover_entry_models(entry, force=False, timeout=2.0):
     now = time.time()
     cached = _MODEL_DISCOVER.get(entry["id"])
-    if not force and cached and (now - cached["at"]) < 300:
+    ttl = (cached or {}).get("ttl", 300)
+    if not force and cached and (now - cached["at"]) < ttl:
         return list(cached["models"])
     probe = _probe_gateway(entry["base_url"], api_key=entry["api_key"], timeout=timeout)
     models = list(probe.get("models") or [])
@@ -856,7 +857,12 @@ def _discover_entry_models(entry, force=False, timeout=4.0):
     else:
         models = models[:25]
     if probe.get("alive"):
-        _MODEL_DISCOVER[entry["id"]] = {"at": now, "models": models}
+        _MODEL_DISCOVER[entry["id"]] = {"at": now, "models": models, "ttl": 300}
+    else:
+        # Negative-cache offline/unreachable endpoints for 60s so UI status doesn't stall
+        prev_models = list((cached or {}).get("models") or [])
+        _MODEL_DISCOVER[entry["id"]] = {"at": now, "models": prev_models, "ttl": 60}
+        return prev_models
     return models
 
 
@@ -870,6 +876,16 @@ def _available_proxy_models(cfg=None, include_live=False, force_refresh=False):
     ]
     seen = {m["id"] for m in models}
     entries = _collect_entries(cfg)
+    live_by_id = {}
+    if include_live and entries:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(8, len(entries))) as pool_exec:
+            futs = {e["id"]: pool_exec.submit(_discover_entry_models, e, force=force_refresh) for e in entries}
+            for eid, fut in futs.items():
+                try:
+                    live_by_id[eid] = fut.result(timeout=3.0)
+                except Exception:
+                    live_by_id[eid] = []
     for entry in entries:
         if entry.get("custom_model"):
             mid = f"{entry['provider']}/{entry['custom_model']}"
@@ -882,7 +898,7 @@ def _available_proxy_models(cfg=None, include_live=False, force_refresh=False):
                 seen.add(mid)
                 models.append({"id": mid, "object": "model", "owned_by": entry["provider"]})
         live_list = (
-            _discover_entry_models(entry, force=force_refresh)
+            live_by_id.get(entry["id"], [])
             if include_live
             else list((_MODEL_DISCOVER.get(entry["id"]) or {}).get("models") or [])
         )
@@ -1116,6 +1132,14 @@ def _upsert_pool_key(prov, api_key, base_url="", model="", label="", priority=No
     with _LOCK:
         pool = _load_pool()
         kid = row_obj["id"]
+        prev_row = next((k for k in (pool.get("keys") or []) if _key_id(k.get("provider"), k.get("api_key")) == kid), None)
+        if isinstance(prev_row, dict):
+            if "models" not in row_obj and isinstance(prev_row.get("models"), dict):
+                row_obj["models"] = dict(prev_row["models"])
+            if "extra_models" not in row_obj and isinstance(prev_row.get("extra_models"), list):
+                row_obj["extra_models"] = list(prev_row["extra_models"])
+            if not label and prev_row.get("label"):
+                row_obj["label"] = prev_row["label"]
         pool["keys"] = [k for k in (pool.get("keys") or []) if _key_id(k.get("provider"), k.get("api_key")) != kid]
         pool["keys"].append(row_obj)
         _save_pool(pool)
