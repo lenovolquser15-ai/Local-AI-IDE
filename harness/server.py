@@ -1004,9 +1004,11 @@ class Handler(BaseHTTPRequestHandler):
             if not mod:
                 _json_response(self, {"ok": False, "error": "freellmapi plugin is not enabled"}, 404)
                 return
-            st = mod._tool_status(load(), {})
+            cfg_now = load()
+            st = mod._tool_status(cfg_now, {})
             st["providers"] = mod.PROVIDERS_CATALOG
             st["strategies"] = list(mod.STRATEGIES)
+            st["upstream"] = mod._upstream_gateway_summary(cfg_now, gw=st.get("upstream_gateway"))
             _json_response(self, st)
             return
 
@@ -1033,7 +1035,8 @@ class Handler(BaseHTTPRequestHandler):
             if not mod:
                 _json_response(self, {"ok": False, "error": "freellmapi plugin is not enabled"}, 404)
                 return
-            st = mod._tool_status(load(), {})
+            cfg_now = load()
+            st = mod._tool_status(cfg_now, {})
             _json_response(self, {
                 "ok": True,
                 "usage": st.get("usage") or {},
@@ -1044,9 +1047,10 @@ class Handler(BaseHTTPRequestHandler):
                 "last_route": st.get("last_route") or {},
                 "router_url": st.get("router_url") or "",
                 "upstream_gateway": st.get("upstream_gateway") or {},
+                "upstream": mod._upstream_gateway_summary(cfg_now, gw=st.get("upstream_gateway")),
                 "providers": mod.PROVIDERS_CATALOG,
                 "strategies": list(mod.STRATEGIES),
-                "local_key_sync": (not tunneled and self.client_address[0] in ("127.0.0.1", "::1") and local_sync_mod.is_enabled(load())),
+                "local_key_sync": (not tunneled and self.client_address[0] in ("127.0.0.1", "::1") and local_sync_mod.is_enabled(cfg_now)),
             })
             return
 
@@ -1376,6 +1380,21 @@ class Handler(BaseHTTPRequestHandler):
                 return
             res = mod._tool_keys(load(), body)
             if res.get("ok") and str(body.get("action") or "").lower() in ("add", "remove", "import_env"):
+                with _PROBE["lock"]:
+                    _PROBE["at"] = 0.0
+            _json_response(self, res, 200 if res.get("ok") else 400)
+            return
+        if path == "/api/freellmapi/upstream":
+            if remote.is_tunnel(self.headers) or self.client_address[0] not in ("127.0.0.1", "::1"):
+                _json_response(self, {"ok": False, "error": "Управление локальным шлюзом :3001 доступно только локально"}, 403)
+                return
+            mod = _freellmapi_module()
+            if not mod:
+                _json_response(self, {"ok": False, "error": "freellmapi plugin is not enabled"}, 404)
+                return
+            act = str(body.get("action") or "check").strip().lower()
+            res = mod.upstream_gateway_action(act, args=body, cfg=load())
+            if res.get("ok") and act in ("start", "stop", "sync_key", "set_prefer"):
                 with _PROBE["lock"]:
                     _PROBE["at"] = 0.0
             _json_response(self, res, 200 if res.get("ok") else 400)

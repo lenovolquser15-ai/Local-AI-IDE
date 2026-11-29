@@ -3488,6 +3488,19 @@ html[data-theme="light"] .cbench-cnt {
   border-color: rgba(86, 134, 254, .45);
   background: rgba(86, 134, 254, .06);
 }
+.fl-upstream-panel {
+  margin-top: 14px;
+  border-color: rgba(34, 197, 94, .35);
+  background: rgba(34, 197, 94, .04);
+}
+.fl-upstream-panel .mm-free-keyrow {
+  flex-wrap: wrap;
+}
+.fl-upstream-panel a.ghost {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+}
 .fl-local-checks {
   display: flex;
   flex-wrap: wrap;

@@ -110,7 +110,7 @@ def test_freellmapi_auto_failover_on_429_and_usage(isolated_freellmapi_env, monk
 
     calls = []
 
-    def fake_request(method, url, headers=None, body=None, timeout=30.0, max_bytes=1024):
+    def fake_request(method, url, headers=None, data=None, timeout=30.0, max_bytes=1024):
         calls.append((method, url))
         if "groq.com" in url:
             return {"status": 429, "text": '{"error":"rate limit exceeded"}', "body": b""}
@@ -145,7 +145,7 @@ def test_freellmapi_builtin_proxy_and_server_router(isolated_freellmapi_env, mon
     mod = isolated_freellmapi_env["mod"]
     plugins.call("freellmapi_keys", cfg, {"action": "add", "provider": "groq", "api_key": "gsk_proxy_test_key"})
 
-    def fake_request(method, url, headers=None, body=None, timeout=30.0, max_bytes=1024):
+    def fake_request(method, url, headers=None, data=None, timeout=30.0, max_bytes=1024):
         if "groq.com" in url and method == "POST":
             return {
                 "status": 200,
@@ -212,10 +212,10 @@ def test_freellmapi_agent_auto_failover_and_explicit_pc_file_edits(isolated_free
 
     seen_calls = []
 
-    def fake_request(method, url, headers=None, body=None, timeout=30.0, max_bytes=1024):
+    def fake_request(method, url, headers=None, data=None, timeout=30.0, max_bytes=1024):
         if method != "POST":
             return {"status": 404, "text": "", "body": b""}
-        payload = json.loads(body.decode("utf-8"))
+        payload = json.loads(data.decode("utf-8"))
         seen_calls.append((url, payload.get("model"), bool(payload.get("tools")), len(payload.get("messages") or [])))
         msgs = payload.get("messages") or []
         has_tool_result = any(m.get("role") == "tool" for m in msgs)
@@ -329,7 +329,7 @@ def test_freellmapi_server_endpoints_and_provider_switching(isolated_freellmapi_
     cfg["model"] = "qwen3.5-4b"
     config_mod.save(cfg)
 
-    def fake_request(method, url, headers=None, body=None, timeout=30.0, max_bytes=1024):
+    def fake_request(method, url, headers=None, data=None, timeout=30.0, max_bytes=1024):
         if method == "GET" and url.endswith("/models") and "groq.com" in url:
             return {"status": 200, "text": json.dumps({"data": [{"id": "llama-3.3-70b-versatile"}, {"id": "openai/gpt-oss-120b"}]}), "body": b""}
         if method == "POST" and "groq.com" in url:
@@ -470,9 +470,9 @@ def test_freellmapi_local_sync_folder_admin_issue_and_clipboard(isolated_freellm
     }
     config_mod.save(cfg)
 
-    def fake_req(method, url, headers=None, body=None, timeout=30.0, max_bytes=1024):
+    def fake_req(method, url, headers=None, data=None, timeout=30.0, max_bytes=1024):
         if url.endswith("/admin/api-keys"):
-            pl = json.loads(body.decode("utf-8"))
+            pl = json.loads(data.decode("utf-8"))
             assert pl["token_limit"] == 0
             return {"status": 201, "text": json.dumps({"api_key": "sk-live-unlimited-999"}), "body": b""}
         if url.endswith("/dashboard/register"):
@@ -505,6 +505,114 @@ def test_freellmapi_local_sync_folder_admin_issue_and_clipboard(isolated_freellm
             timeout=5,
         ).json()
         assert c2["ok"] is True and c2["added"] is True and c2["provider"] == "gemini"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_freellmapi_upstream_env_sync_and_routing(isolated_freellmapi_env, monkeypatch):
+    """Original tashfeenahmed/freellmapi integration: .env ENCRYPTION_KEY generation, desktop-session sync, /livez+/readyz routing & pool fallback."""
+    mod = isolated_freellmapi_env["mod"]
+    cfg = isolated_freellmapi_env["cfg"]
+
+    target_dir = isolated_freellmapi_env["data_dir"] / "freellmapi"
+    env_file = mod._ensure_upstream_env(str(target_dir), port=3001)
+    env_text = open(env_file, "r", encoding="utf-8").read()
+    kv = dict(line.split("=", 1) for line in env_text.splitlines() if "=" in line)
+    assert len(kv["ENCRYPTION_KEY"]) == 64
+    assert kv["PORT"] == "3001"
+    assert kv["HOST"] == "127.0.0.1"
+
+    # Re-running preserves the existing ENCRYPTION_KEY
+    env_file2 = mod._ensure_upstream_env(str(target_dir), port=3001)
+    assert open(env_file2, "r", encoding="utf-8").read() == env_text
+
+    # Add a fallback key in builtin pool too
+    plugins.call("freellmapi_keys", cfg, {"action": "add", "provider": "groq", "api_key": "gsk_fallback_1234567890abcd"})
+
+    gw_calls = []
+    fail_gw = {"flag": False}
+
+    def fake_req(method, url, headers=None, data=None, timeout=30.0, max_bytes=1024):
+        if url == "http://127.0.0.1:3001/livez":
+            return {"status": 200, "text": json.dumps({"status": "ok", "version": "0.4.1"}), "body": b""}
+        if url == "http://127.0.0.1:3001/readyz":
+            return {"status": 200, "text": json.dumps({"status": "ok", "ready_upstreams": 2}), "body": b""}
+        if url == "http://127.0.0.1:3001/api/auth/desktop-session":
+            return {"status": 200, "text": json.dumps({"token": "tok_desktop_abc"}), "body": b""}
+        if url == "http://127.0.0.1:3001/api/settings/api-key":
+            assert headers.get("Authorization") == "Bearer tok_desktop_abc"
+            return {"status": 200, "text": json.dumps({"apiKey": "freellmapi-unified-test-999"}), "body": b""}
+        if url == "http://127.0.0.1:3001/api/keys":
+            return {"status": 200, "text": json.dumps({"keys": [{"id": 1}, {"id": 2}]}), "body": b""}
+        if url == "http://127.0.0.1:3001/v1/models":
+            if headers.get("Authorization") != "Bearer freellmapi-unified-test-999":
+                return {"status": 401, "text": "unauthorized", "body": b""}
+            return {"status": 200, "text": json.dumps({"data": [{"id": "groq/llama-3.3-70b-versatile"}]}), "body": b""}
+        if url == "http://127.0.0.1:3001/v1/chat/completions":
+            gw_calls.append(headers.get("Authorization"))
+            if fail_gw["flag"]:
+                return {"status": 503, "text": "upstream down", "body": b""}
+            return {
+                "status": 200,
+                "text": json.dumps({
+                    "model": "groq/llama-3.3-70b-versatile",
+                    "choices": [{"message": {"role": "assistant", "content": "from-node-3001"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12},
+                }),
+                "body": b"",
+            }
+        if url == "https://api.groq.com/openai/v1/chat/completions":
+            return {
+                "status": 200,
+                "text": json.dumps({
+                    "model": "llama-3.3-70b-versatile",
+                    "choices": [{"message": {"role": "assistant", "content": "from-pool-fallback"}}],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7},
+                }),
+                "body": b"",
+            }
+        return {"status": 404, "text": "not found", "body": b""}
+
+    monkeypatch.setattr(netio, "request", fake_req)
+
+    # First check: alive + ready, key not synced yet; _route_chat_completion auto-syncs unified key and routes via :3001
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        sync_res = requests.post(f"{base}/api/freellmapi/upstream", json={"action": "sync_key"}, timeout=5).json()
+        assert sync_res["ok"] is True
+        assert sync_res["upstream"]["api_key_set"] is True
+        assert sync_res["upstream"]["ready"] is True
+        assert sync_res["upstream"]["models_count"] == 1
+
+        cfg_saved = config_mod.load()
+        assert cfg_saved["plugin_settings"]["freellmapi"]["gateway_api_key"] == "freellmapi-unified-test-999"
+
+        chat1 = mod._route_chat_completion(cfg_saved, {"model": "auto", "messages": [{"role": "user", "content": "hi"}]})
+        assert chat1["ok"] is True and chat1["routed_via"] == "upstream_gateway"
+        assert gw_calls[-1] == "Bearer freellmapi-unified-test-999"
+
+        # If :3001 fails at runtime, automatically falls back to builtin pool
+        fail_gw["flag"] = True
+        chat2 = mod._route_chat_completion(cfg_saved, {"model": "auto", "messages": [{"role": "user", "content": "hi"}]})
+        assert chat2["ok"] is True and chat2["routed_via"] == "builtin_pool"
+
+        # Toggling prefer_upstream_gateway=False switches routing preference to builtin pool directly
+        pref_res = requests.post(
+            f"{base}/api/freellmapi/upstream",
+            json={"action": "set_prefer", "prefer": False},
+            timeout=5,
+        ).json()
+        assert pref_res["ok"] is True and pref_res["prefer_upstream_gateway"] is False
+        fail_gw["flag"] = False
+        before_cnt = len(gw_calls)
+        chat3 = mod._route_chat_completion(config_mod.load(), {"model": "auto", "messages": [{"role": "user", "content": "hi"}]})
+        assert chat3["ok"] is True and chat3["routed_via"] == "builtin_pool"
+        assert len(gw_calls) == before_cnt
     finally:
         srv.shutdown()
         srv.server_close()

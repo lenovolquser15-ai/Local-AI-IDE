@@ -13,10 +13,13 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import secrets
 import shutil
+import signal
 import subprocess
 import threading
 import time
+import webbrowser
 
 from harness import config as config_mod
 from harness import netio
@@ -34,6 +37,7 @@ DESC = (
 SETTINGS = [
     {"key": "gateway_url", "label": "URL внешнего шлюза FreeLLMAPI (если запущен Node/Docker)", "type": "string", "default": "http://127.0.0.1:3001/v1"},
     {"key": "gateway_api_key", "label": "Единый ключ FreeLLMAPI (если используется внешний шлюз)", "type": "password", "default": ""},
+    {"key": "prefer_upstream_gateway", "label": "Предпочитать локальный шлюз :3001 (tashfeenahmed/freellmapi), когда он готов", "type": "bool", "default": True},
     {"key": "proxy_port", "label": "Порт отдельного локального прокси-шлюза", "type": "number", "default": 3001},
     {"key": "default_strategy", "label": "Стратегия по умолчанию (auto | auto:coder | auto:smart | auto:fast | auto:balanced)", "type": "string", "default": "auto"},
     {"key": "auto_start_proxy", "label": "Автозапуск встроенного прокси при старте", "type": "bool", "default": True},
@@ -534,7 +538,7 @@ def _collect_entries(cfg=None, provider_filter=""):
 def _probe_gateway(url, api_key="", timeout=2.5):
     base = str(url or "").strip().rstrip("/")
     if not base:
-        return {"alive": False, "url": "", "models": []}
+        return {"alive": False, "url": "", "models": [], "status": 0}
     if not base.endswith("/v1"):
         cand_models = base + "/v1/models"
         base_v1 = base + "/v1"
@@ -546,13 +550,280 @@ def _probe_gateway(url, api_key="", timeout=2.5):
         headers["Authorization"] = f"Bearer {api_key}"
     try:
         res = netio.request("GET", cand_models, headers=headers, timeout=timeout, max_bytes=1_024_000)
-        if 200 <= int(res.get("status") or 0) < 300:
+        status = int(res.get("status") or 0)
+        if 200 <= status < 300:
             payload = json.loads(res.get("text") or "{}")
             models = [m.get("id") for m in (payload.get("data") or []) if isinstance(m, dict) and m.get("id")]
-            return {"alive": True, "url": base_v1, "models": models}
+            return {"alive": True, "url": base_v1, "models": models, "status": status}
+        return {"alive": False, "url": base_v1, "models": [], "status": status}
     except Exception:
         pass
-    return {"alive": False, "url": base_v1, "models": []}
+    return {"alive": False, "url": base_v1, "models": [], "status": 0}
+
+
+def _upstream_root_from_url(url):
+    base = str(url or "").strip().rstrip("/")
+    if base.endswith("/v1"):
+        return base[:-3].rstrip("/")
+    return base
+
+
+def _find_node_bins():
+    """Locate node and npm binaries via PATH or standard Windows/AutoClaw paths."""
+    node_bin = shutil.which("node") or ""
+    npm_bin = shutil.which("npm") or ""
+    candidates = []
+    if os.name == "nt":
+        pf = os.environ.get("ProgramFiles") or r"C:\Program Files"
+        pfx86 = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
+        local_app = os.environ.get("LOCALAPPDATA") or ""
+        candidates.extend([
+            os.path.join(pf, "AutoClaw", "resources", "node"),
+            os.path.join(pf, "nodejs"),
+            os.path.join(pfx86, "nodejs"),
+            os.path.join(local_app, "Programs", "nodejs") if local_app else "",
+            os.path.join(local_app, "Programs", "AutoClaw", "resources", "node") if local_app else "",
+        ])
+    else:
+        candidates.extend(["/usr/local/bin", "/usr/bin", os.path.expanduser("~/.nvm/current/bin")])
+    for folder in candidates:
+        if not folder or not os.path.isdir(folder):
+            continue
+        if not node_bin:
+            c_node = os.path.join(folder, "node.exe" if os.name == "nt" else "node")
+            if os.path.isfile(c_node):
+                node_bin = c_node
+        if not npm_bin:
+            for nm in (("npm.cmd", "npm.exe", "npm") if os.name == "nt" else ("npm",)):
+                c_npm = os.path.join(folder, nm)
+                if os.path.isfile(c_npm):
+                    npm_bin = c_npm
+                    break
+    return {"node": node_bin, "npm": npm_bin}
+
+
+def _node_env(bins=None, extra=None):
+    env = dict(os.environ)
+    dirs = []
+    for p in ((bins or {}).get("node"), (bins or {}).get("npm")):
+        if p:
+            d = os.path.dirname(p)
+            if d and d not in dirs:
+                dirs.append(d)
+    if dirs:
+        env["PATH"] = os.pathsep.join(dirs + ([env.get("PATH", "")] if env.get("PATH") else []))
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _upstream_pid_file():
+    return os.path.join(config_mod.data_dir(), "freellmapi_upstream.pid")
+
+
+def _ensure_upstream_env(target_dir, port=3001):
+    """Ensure target_dir/.env exists with a generated 64-hex ENCRYPTION_KEY, PORT and HOST."""
+    os.makedirs(target_dir, exist_ok=True)
+    env_path = os.path.join(target_dir, ".env")
+    existing_lines = []
+    keys = {}
+    if os.path.isfile(env_path):
+        try:
+            with open(env_path, "r", encoding="utf-8", errors="replace") as fh:
+                existing_lines = fh.read().splitlines()
+        except Exception:
+            existing_lines = []
+        for ln in existing_lines:
+            s = ln.strip()
+            if s and not s.startswith("#") and "=" in s:
+                k, v = s.split("=", 1)
+                keys[k.strip()] = v.strip()
+
+    changed = False
+    enc = str(keys.get("ENCRYPTION_KEY") or "").strip()
+    if len(enc) != 64:
+        enc = secrets.token_hex(32)
+        keys["ENCRYPTION_KEY"] = enc
+        changed = True
+    if not str(keys.get("PORT") or "").strip():
+        keys["PORT"] = str(int(port or 3001))
+        changed = True
+    if not str(keys.get("HOST") or "").strip():
+        keys["HOST"] = "127.0.0.1"
+        changed = True
+
+    if changed or not os.path.isfile(env_path):
+        new_lines = []
+        seen_k = set()
+        for ln in existing_lines:
+            s = ln.strip()
+            if s and not s.startswith("#") and "=" in s:
+                k = s.split("=", 1)[0].strip()
+                if k in ("ENCRYPTION_KEY", "PORT", "HOST"):
+                    if k not in seen_k:
+                        new_lines.append(f"{k}={keys[k]}")
+                        seen_k.add(k)
+                    continue
+            new_lines.append(ln)
+        for req_k in ("ENCRYPTION_KEY", "PORT", "HOST"):
+            if req_k not in seen_k:
+                new_lines.append(f"{req_k}={keys[req_k]}")
+        with open(env_path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n".join(new_lines).rstrip("\n") + "\n")
+    return env_path
+
+
+def _is_loopback_url(url):
+    low = str(url or "").lower()
+    return low.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
+
+
+def _fetch_upstream_unified_key(root_url, timeout=2.5):
+    """Fetch unified freellmapi-... key from upstream desktop-session + /api/settings/api-key."""
+    root = str(root_url or "").strip().rstrip("/")
+    if not root or not _is_loopback_url(root):
+        return {"ok": False, "error": "Desktop-автосинхронизация ключа работает только на 127.0.0.1 / localhost"}
+    try:
+        sess = netio.request(
+            "POST",
+            f"{root}/api/auth/desktop-session",
+            headers={"Accept": "application/json", "Content-Type": "application/json", "Origin": root},
+            data=b"{}",
+            timeout=timeout,
+            max_bytes=64_000,
+        )
+        if int(sess.get("status") or 0) != 200:
+            err_txt = (sess.get("text") or "")[:200]
+            return {"ok": False, "status": int(sess.get("status") or 0), "error": err_txt or "Desktop session disabled"}
+        token = str((json.loads(sess.get("text") or "{}")).get("token") or "").strip()
+        if not token:
+            return {"ok": False, "error": "Пустой session token от шлюза"}
+        res = netio.request(
+            "GET",
+            f"{root}/api/settings/api-key",
+            headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+            timeout=timeout,
+            max_bytes=64_000,
+        )
+        if int(res.get("status") or 0) != 200:
+            return {"ok": False, "status": int(res.get("status") or 0), "error": (res.get("text") or "")[:200]}
+        api_key = str((json.loads(res.get("text") or "{}")).get("apiKey") or "").strip()
+        if not api_key:
+            return {"ok": False, "error": "Не удалось получить единый ключ из /api/settings/api-key"}
+        keys_count = None
+        try:
+            kres = netio.request(
+                "GET",
+                f"{root}/api/keys",
+                headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+                timeout=timeout,
+                max_bytes=512_000,
+            )
+            if int(kres.get("status") or 0) == 200:
+                kd = json.loads(kres.get("text") or "{}")
+                if isinstance(kd, dict) and isinstance(kd.get("keys"), list):
+                    keys_count = len(kd["keys"])
+                elif isinstance(kd, list):
+                    keys_count = len(kd)
+        except Exception:
+            pass
+        return {"ok": True, "api_key": api_key, "keys_count": keys_count}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _sync_upstream_unified_key(cfg=None, root_url=""):
+    gw = _detect_upstream_gateway(cfg) if not root_url else {"alive": True, "dashboard_url": _upstream_root_from_url(root_url), "url": _upstream_root_from_url(root_url) + "/v1"}
+    root = _upstream_root_from_url(root_url or gw.get("dashboard_url") or gw.get("url") or "http://127.0.0.1:3001")
+    fetched = _fetch_upstream_unified_key(root)
+    if not fetched.get("ok"):
+        return fetched
+    api_key = fetched["api_key"]
+    base_v1 = f"{root}/v1"
+    with config_mod.LOCK:
+        cur = config_mod.load()
+        p_all = dict(cur.get("plugin_settings") or {})
+        f_set = dict(p_all.get(NAME) or {})
+        f_set["gateway_url"] = base_v1
+        f_set["gateway_api_key"] = api_key
+        p_all[NAME] = f_set
+        cur["plugin_settings"] = p_all
+        provs = dict(cur.get("providers") or {})
+        if isinstance(provs.get("freellmapi"), dict):
+            existing_bu = str(provs["freellmapi"].get("base_url") or "").rstrip("/")
+            if not existing_bu or existing_bu.startswith(root):
+                provs["freellmapi"] = dict(provs["freellmapi"], api_key=api_key)
+                cur["providers"] = provs
+        config_mod.save(cur)
+    return {
+        "ok": True,
+        "url": base_v1,
+        "dashboard_url": root,
+        "api_key": api_key,
+        "masked_key": _mask_key(api_key),
+        "keys_count": fetched.get("keys_count"),
+    }
+
+
+def _probe_upstream_health(root_url, api_key="", timeout=1.2):
+    """Probe Node tashfeenahmed/freellmapi gateway using /livez, /readyz and optional /v1/models."""
+    root = str(root_url or "").strip().rstrip("/")
+    base_v1 = f"{root}/v1"
+    result = {
+        "alive": False,
+        "ready": False,
+        "ready_upstreams": 0,
+        "ready_reason": "",
+        "version": "",
+        "url": base_v1,
+        "dashboard_url": root,
+        "models": [],
+        "api_key": api_key,
+        "api_key_set": bool(api_key),
+        "api_key_masked": _mask_key(api_key) if api_key else "",
+    }
+    if not root:
+        return result
+    try:
+        lz = netio.request("GET", f"{root}/livez", headers={"Accept": "application/json"}, timeout=timeout, max_bytes=64_000)
+        if 200 <= int(lz.get("status") or 0) < 300:
+            payload = json.loads(lz.get("text") or "{}")
+            if isinstance(payload, dict) and payload.get("status") == "ok":
+                result["alive"] = True
+                result["version"] = str(payload.get("version") or "")
+    except Exception:
+        pass
+    if not result["alive"]:
+        try:
+            pg = netio.request("GET", f"{root}/api/ping", headers={"Accept": "application/json"}, timeout=timeout, max_bytes=32_000)
+            if 200 <= int(pg.get("status") or 0) < 300:
+                payload = json.loads(pg.get("text") or "{}")
+                if isinstance(payload, dict) and payload.get("status") == "ok":
+                    result["alive"] = True
+        except Exception:
+            pass
+    if result["alive"]:
+        try:
+            rz = netio.request("GET", f"{root}/readyz", headers={"Accept": "application/json"}, timeout=timeout, max_bytes=64_000)
+            rstat = int(rz.get("status") or 0)
+            rdata = json.loads(rz.get("text") or "{}")
+            if 200 <= rstat < 300 and isinstance(rdata, dict) and rdata.get("status") == "ok":
+                result["ready"] = True
+                result["ready_upstreams"] = int(rdata.get("ready_upstreams") or 1)
+            elif isinstance(rdata, dict):
+                result["ready_reason"] = str(rdata.get("reason") or f"http_{rstat}")
+        except Exception:
+            pass
+        if api_key:
+            mp = _probe_gateway(base_v1, api_key=api_key, timeout=timeout)
+            result["models"] = list(mp.get("models") or [])
+        return result
+    mp = _probe_gateway(base_v1, api_key=api_key, timeout=timeout)
+    if mp.get("alive"):
+        result["alive"] = True
+        result["ready"] = True
+        result["models"] = list(mp.get("models") or [])
+    return result
 
 
 def _detect_upstream_gateway(cfg=None):
@@ -563,15 +834,29 @@ def _detect_upstream_gateway(cfg=None):
     seen = set()
     for url in candidates:
         norm = url.rstrip("/")
-        if norm in seen:
+        if not norm or norm in seen:
             continue
         seen.add(norm)
         if _PROXY_STATE.get("server") and f":{_PROXY_STATE['port']}" in norm:
             continue
-        probe = _probe_gateway(norm, api_key=gw_key, timeout=1.2)
+        root = _upstream_root_from_url(norm)
+        probe = _probe_upstream_health(root, api_key=gw_key, timeout=1.2)
         if probe["alive"]:
-            return {**probe, "api_key": gw_key}
-    return {"alive": False, "url": gw_url, "models": [], "api_key": gw_key}
+            return probe
+    root = _upstream_root_from_url(gw_url or "http://127.0.0.1:3001")
+    return {
+        "alive": False,
+        "ready": False,
+        "ready_upstreams": 0,
+        "ready_reason": "",
+        "version": "",
+        "url": f"{root}/v1",
+        "dashboard_url": root,
+        "models": [],
+        "api_key": gw_key,
+        "api_key_set": bool(gw_key),
+        "api_key_masked": _mask_key(gw_key) if gw_key else "",
+    }
 
 
 def _infer_provider_for_model(model_str, entries=None):
@@ -661,7 +946,7 @@ def _call_openai_compat(base_url, api_key, payload, extra_headers=None, timeout=
     if extra_headers:
         headers.update(extra_headers)
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    res = netio.request("POST", url, headers=headers, body=body, timeout=timeout, max_bytes=4_000_000)
+    res = netio.request("POST", url, headers=headers, data=body, timeout=timeout, max_bytes=4_000_000)
     status = int(res.get("status") or 0)
     text = res.get("text") or ""
     if status >= 400:
@@ -690,7 +975,19 @@ def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", tr
 
     entries = _collect_entries(cfg, provider_filter=provider_filter)
     gw = _detect_upstream_gateway(cfg) if try_gateway else {"alive": False}
-    if (strategy == "local_gateway" or not entries) and gw.get("alive"):
+    if gw.get("alive") and not gw.get("api_key") and _is_loopback_url(gw.get("dashboard_url") or ""):
+        synced = _sync_upstream_unified_key(cfg, root_url=gw.get("dashboard_url") or "")
+        if synced.get("ok"):
+            gw["api_key"] = synced["api_key"]
+            gw["api_key_set"] = True
+            gw["api_key_masked"] = synced["masked_key"]
+    prefer_gw = bool(ps.get("prefer_upstream_gateway", True))
+    use_gw = gw.get("alive") and (
+        strategy == "local_gateway"
+        or not entries
+        or (prefer_gw and not provider_filter and bool(gw.get("api_key")) and bool(gw.get("ready")))
+    )
+    if use_gw:
         gw_payload = dict(payload)
         gw_payload["model"] = req_model or (ps.get("default_strategy") or "auto")
         gw_payload["stream"] = False
@@ -907,6 +1204,14 @@ def _available_proxy_models(cfg=None, include_live=False, force_refresh=False):
             if mid not in seen:
                 seen.add(mid)
                 models.append({"id": mid, "object": "model", "owned_by": entry["provider"]})
+    # Include models exposed by the local tashfeenahmed/freellmapi gateway when alive
+    if include_live or not entries:
+        gw = _detect_upstream_gateway(cfg)
+        if gw.get("alive") and gw.get("models"):
+            for gm in (gw.get("models") or [])[:60]:
+                if gm not in seen:
+                    seen.add(gm)
+                    models.append({"id": gm, "object": "model", "owned_by": "freellmapi-gateway"})
     # Also include popular catalog presets so every supported provider's top models are browsable out-of-the-box
     for p in PROVIDERS_CATALOG:
         for m_name in (p.get("models") or {}).values():
@@ -1055,8 +1360,8 @@ def _tool_status(cfg, args):
             "base_url": f"http://127.0.0.1:{proxy_port}/v1" if proxy_running else "",
         },
         "env": {
-            "node": bool(shutil.which("node")),
-            "npm": bool(shutil.which("npm")),
+            "node": bool(_find_node_bins().get("node")),
+            "npm": bool(_find_node_bins().get("npm")),
             "docker": bool(shutil.which("docker")),
             "git": bool(shutil.which("git")),
             "cloned_dir": _upstream_dir() if os.path.isdir(_upstream_dir()) else "",
@@ -1369,33 +1674,98 @@ def _tool_proxy(cfg, args):
     return {"ok": False, "error": f"Неизвестное action='{action}'. Используй status | start | stop | connect_localharness"}
 
 
-def _tool_setup(cfg, args):
-    action = str(args.get("action") or "check").strip().lower()
+def _upstream_gateway_summary(cfg=None, gw=None):
     target_dir = _upstream_dir()
-    git_bin = shutil.which("git")
-    node_bin = shutil.which("node")
-    npm_bin = shutil.which("npm")
-    docker_bin = shutil.which("docker")
+    bins = _find_node_bins()
+    git_bin = shutil.which("git") or ""
+    docker_bin = shutil.which("docker") or ""
+    gw_info = gw if isinstance(gw, dict) else _detect_upstream_gateway(cfg)
+    ps = _plugin_settings(cfg)
+    proc = _UPSTREAM_PROC.get("proc")
+    managed_pid = proc.pid if (proc and proc.poll() is None) else 0
+    if not managed_pid and os.path.isfile(_upstream_pid_file()):
+        try:
+            with open(_upstream_pid_file(), "r", encoding="utf-8") as fh:
+                managed_pid = int(fh.read().strip() or 0)
+        except Exception:
+            managed_pid = 0
+    cloned = os.path.isdir(os.path.join(target_dir, ".git")) or os.path.isfile(os.path.join(target_dir, "package.json"))
+    built = os.path.isfile(os.path.join(target_dir, "server", "dist", "index.js")) and os.path.isfile(os.path.join(target_dir, "client", "dist", "index.html"))
+    node_modules = os.path.isdir(os.path.join(target_dir, "node_modules"))
+    has_env = os.path.isfile(os.path.join(target_dir, ".env"))
+    return {
+        "ok": True,
+        "repo": UPSTREAM_REPO,
+        "target_dir": target_dir,
+        "cloned": cloned,
+        "installed": cloned and node_modules,
+        "built": built,
+        "has_env": has_env,
+        "node_installed": bool(bins.get("node")),
+        "npm_installed": bool(bins.get("npm")),
+        "node_path": bins.get("node") or "",
+        "npm_path": bins.get("npm") or "",
+        "docker_installed": bool(docker_bin),
+        "git_installed": bool(git_bin),
+        "managed_pid": managed_pid,
+        "running": bool(gw_info.get("alive")),
+        "ready": bool(gw_info.get("ready")),
+        "ready_upstreams": int(gw_info.get("ready_upstreams") or 0),
+        "ready_reason": gw_info.get("ready_reason") or "",
+        "version": gw_info.get("version") or "",
+        "url": gw_info.get("url") or "http://127.0.0.1:3001/v1",
+        "dashboard_url": gw_info.get("dashboard_url") or "http://127.0.0.1:3001",
+        "api_key_set": bool(gw_info.get("api_key")),
+        "api_key_masked": gw_info.get("api_key_masked") or "",
+        "models_count": len(gw_info.get("models") or []),
+        "prefer_upstream_gateway": bool(ps.get("prefer_upstream_gateway", True)),
+        "gateway": {k: v for k, v in gw_info.items() if k != "api_key"},
+    }
 
-    if action == "check":
-        return {
-            "ok": True,
-            "repo": UPSTREAM_REPO,
-            "target_dir": target_dir,
-            "cloned": os.path.isdir(os.path.join(target_dir, ".git")),
-            "node_installed": bool(node_bin),
-            "npm_installed": bool(npm_bin),
-            "docker_installed": bool(docker_bin),
-            "git_installed": bool(git_bin),
-            "gateway": _detect_upstream_gateway(cfg),
-        }
 
-    if action == "install":
-        if not git_bin:
-            return {"ok": False, "error": "Git не найден в PATH. Либо пользуйся встроенным Python-роутером через freellmapi_keys + провайдер FreeLLMAPI (Node/Git не нужны)!"}
+def _stop_pid(pid):
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+        return True
+    except Exception:
+        return False
+
+
+def upstream_gateway_action(action, args=None, cfg=None):
+    """Install, start, stop, inspect or sync unified key from data/freellmapi Node gateway."""
+    act = str(action or "check").strip().lower()
+    args = dict(args or {})
+    target_dir = _upstream_dir()
+    bins = _find_node_bins()
+    git_bin = shutil.which("git") or ""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    port = int(args.get("port") or 3001)
+
+    if act == "check":
+        return _upstream_gateway_summary(cfg)
+
+    if act == "sync_key":
+        res = _sync_upstream_unified_key(cfg, root_url=str(args.get("url") or ""))
+        if not res.get("ok"):
+            return res
+        return {**res, "upstream": _upstream_gateway_summary(config_mod.load())}
+
+    if act == "open_ui":
+        gw = _detect_upstream_gateway(cfg)
+        dash = str(gw.get("dashboard_url") or f"http://127.0.0.1:{port}").strip()
+        try:
+            webbrowser.open(dash)
+            return {"ok": True, "opened": dash}
+        except Exception as exc:
+            return {"ok": False, "dashboard_url": dash, "error": str(exc)}
+
+    if act == "install":
         os.makedirs(os.path.dirname(target_dir), exist_ok=True)
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        if not os.path.isdir(os.path.join(target_dir, ".git")):
+        if not os.path.isdir(target_dir) or not os.path.isfile(os.path.join(target_dir, "package.json")):
+            if not git_bin:
+                return {"ok": False, "error": "Git не найден для клонирования tashfeenahmed/freellmapi."}
             proc = subprocess.run(
                 [git_bin, "clone", "--depth", "1", UPSTREAM_REPO, target_dir],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -1403,60 +1773,190 @@ def _tool_setup(cfg, args):
             )
             if proc.returncode != 0:
                 return {"ok": False, "error": (proc.stderr or proc.stdout or "git clone failed")[-600:]}
-        else:
-            subprocess.run([git_bin, "-C", target_dir, "pull"], capture_output=True, timeout=60, creationflags=flags)
 
-        if npm_bin:
-            npm_cmd = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", npm_bin, "install"] if os.name == "nt" else [npm_bin, "install"]
+        _ensure_upstream_env(target_dir, port=port)
+        if not bins.get("node") or not bins.get("npm"):
+            return {
+                "ok": False,
+                "dir": target_dir,
+                "error": "Node.js / npm (20+) не найдены. Установите Node.js LTS или используйте встроенный Python-пул LocalHarness.",
+            }
+
+        env = _node_env(bins)
+        force = bool(args.get("force"))
+        if force or not os.path.isdir(os.path.join(target_dir, "node_modules")):
+            npm_cmd = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", bins["npm"], "install", "--no-audit", "--no-fund"] if os.name == "nt" else [bins["npm"], "install", "--no-audit", "--no-fund"]
             p2 = subprocess.run(
-                npm_cmd, cwd=target_dir, capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=300, creationflags=flags,
+                npm_cmd, cwd=target_dir, env=env, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=420, creationflags=flags,
             )
             if p2.returncode != 0:
                 return {"ok": False, "dir": target_dir, "error": "npm install failed: " + (p2.stderr or p2.stdout)[-600:]}
+
+        need_build = force or not os.path.isfile(os.path.join(target_dir, "server", "dist", "index.js")) or not os.path.isfile(os.path.join(target_dir, "client", "dist", "index.html"))
+        if need_build:
+            bld_cmd = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", bins["npm"], "run", "build"] if os.name == "nt" else [bins["npm"], "run", "build"]
+            p3 = subprocess.run(
+                bld_cmd, cwd=target_dir, env=env, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=300, creationflags=flags,
+            )
+            if p3.returncode != 0:
+                return {"ok": False, "dir": target_dir, "error": "npm run build failed: " + (p3.stderr or p3.stdout)[-600:]}
+
         return {
             "ok": True,
             "dir": target_dir,
-            "npm_installed": bool(npm_bin),
-            "note": "Репозиторий tashfeenahmed/freellmapi установлен в " + target_dir,
+            "note": "Оригинальный шлюз tashfeenahmed/freellmapi установлен, собран и получил ENCRYPTION_KEY в .env.",
+            "upstream": _upstream_gateway_summary(cfg),
         }
 
-    if action == "start":
+    if act == "start":
+        with _LOCK:
+            if _PROXY_STATE.get("server") and int(_PROXY_STATE.get("port") or 0) == port:
+                try:
+                    _PROXY_STATE["server"].shutdown()
+                    _PROXY_STATE["server"].server_close()
+                except Exception:
+                    pass
+                _PROXY_STATE.update({"server": None, "thread": None, "port": 0, "started_at": 0.0})
+
         gw = _detect_upstream_gateway(cfg)
         if gw.get("alive"):
-            return {"ok": True, "already_running": True, "gateway": gw}
-        if not os.path.isdir(target_dir) or not npm_bin:
+            synced = {}
+            if not gw.get("api_key") and _is_loopback_url(gw.get("dashboard_url") or ""):
+                synced = _sync_upstream_unified_key(cfg, root_url=gw.get("dashboard_url") or "")
             return {
-                "ok": False,
-                "error": "Для запуска оригинального Node-шлюза сначала вызови freellmapi_setup(action='install') (требуется Node.js 20+), "
-                         "либо используй встроенный шлюз: просто выбери провайдер FreeLLMAPI в чате!",
+                "ok": True,
+                "already_running": True,
+                "synced_key": bool(synced.get("ok")),
+                "upstream": _upstream_gateway_summary(config_mod.load()),
             }
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        cmd = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", npm_bin, "start"] if os.name == "nt" else [npm_bin, "start"]
-        proc = subprocess.Popen(
-            cmd, cwd=target_dir, stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=flags,
-        )
+
+        dist_entry = os.path.join(target_dir, "server", "dist", "index.js")
+        if not os.path.isdir(target_dir) or not os.path.isdir(os.path.join(target_dir, "node_modules")) or not os.path.isfile(dist_entry):
+            if args.get("auto_install"):
+                inst = upstream_gateway_action("install", args=args, cfg=cfg)
+                if not inst.get("ok"):
+                    return inst
+            else:
+                return {
+                    "ok": False,
+                    "error": "Шлюз ещё не установлен/не собран в data/freellmapi. Нажмите «Установить :3001» (или вызовите action='install').",
+                }
+        if not bins.get("node"):
+            return {"ok": False, "error": "Node.js не найден на компьютере."}
+
+        _ensure_upstream_env(target_dir, port=port)
+        env = _node_env(bins, extra={
+            "FREEAPI_DESKTOP": "1",
+            "HOST": "127.0.0.1",
+            "PORT": str(port),
+        })
+        log_path = os.path.join(config_mod.data_dir(), "freellmapi_upstream.log")
+        os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
+        log_fh = open(log_path, "a", encoding="utf-8", errors="replace")
+        detach_flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        try:
+            proc = subprocess.Popen(
+                [bins["node"], dist_entry],
+                cwd=target_dir,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                creationflags=detach_flags or flags,
+            )
+        finally:
+            try:
+                log_fh.close()
+            except Exception:
+                pass
+
         _UPSTREAM_PROC["proc"] = proc
         _UPSTREAM_PROC["cwd"] = target_dir
-        deadline = time.time() + 12.0
+        _UPSTREAM_PROC["port"] = port
+        try:
+            with open(_upstream_pid_file(), "w", encoding="utf-8") as fh:
+                fh.write(str(proc.pid))
+        except Exception:
+            pass
+
+        deadline = time.time() + 14.0
         while time.time() < deadline:
-            time.sleep(0.6)
+            time.sleep(0.45)
+            if proc.poll() is not None:
+                return {"ok": False, "error": f"Шлюз :3001 завершился при старте (код {proc.returncode}). См. {log_path}"}
             gw = _detect_upstream_gateway(cfg)
             if gw.get("alive"):
-                return {"ok": True, "pid": proc.pid, "gateway": gw}
-        return {"ok": True, "pid": proc.pid, "note": "Процесс запущен, дашборд скоро поднимется на http://127.0.0.1:3001"}
+                synced = {}
+                if not gw.get("api_key") and _is_loopback_url(gw.get("dashboard_url") or ""):
+                    synced = _sync_upstream_unified_key(cfg, root_url=gw.get("dashboard_url") or "")
+                return {
+                    "ok": True,
+                    "pid": proc.pid,
+                    "synced_key": bool(synced.get("ok")),
+                    "upstream": _upstream_gateway_summary(config_mod.load()),
+                }
+        return {
+            "ok": True,
+            "pid": proc.pid,
+            "note": f"Процесс запущен (PID {proc.pid}), дашборд поднимается на http://127.0.0.1:{port}",
+            "upstream": _upstream_gateway_summary(cfg),
+        }
 
-    if action == "stop":
+    if act == "stop":
+        stopped = False
         proc = _UPSTREAM_PROC.get("proc")
         if proc and proc.poll() is None:
-            proc.terminate()
+            try:
+                proc.terminate()
+                proc.wait(timeout=4)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
             _UPSTREAM_PROC["proc"] = None
-            return {"ok": True, "stopped": True}
-        return {"ok": True, "stopped": False, "note": "Управляемый процесс upstream не запущен"}
+            stopped = True
+        if not stopped and os.path.isfile(_upstream_pid_file()):
+            try:
+                with open(_upstream_pid_file(), "r", encoding="utf-8") as fh:
+                    pid = int(fh.read().strip() or 0)
+                if pid > 0 and _stop_pid(pid):
+                    stopped = True
+            except Exception:
+                pass
+        try:
+            if os.path.isfile(_upstream_pid_file()):
+                os.remove(_upstream_pid_file())
+        except Exception:
+            pass
+        time.sleep(0.3)
+        return {
+            "ok": True,
+            "stopped": stopped,
+            "upstream": _upstream_gateway_summary(cfg),
+            "note": "Узел :3001 остановлен." if stopped else "Управляемый процесс не был запущен (если сервер запущен отдельно в терминале, закройте его там).",
+        }
 
-    return {"ok": False, "error": f"Неизвестное action='{action}'. Используй check | install | start | stop"}
+    if act == "set_prefer":
+        prefer = bool(args.get("prefer", True))
+        with config_mod.LOCK:
+            cur = config_mod.load()
+            p_all = dict(cur.get("plugin_settings") or {})
+            f_set = dict(p_all.get(NAME) or {})
+            f_set["prefer_upstream_gateway"] = prefer
+            p_all[NAME] = f_set
+            cur["plugin_settings"] = p_all
+            config_mod.save(cur)
+        return {"ok": True, "prefer_upstream_gateway": prefer, "upstream": _upstream_gateway_summary(config_mod.load())}
+
+    return {"ok": False, "error": f"Неизвестное action='{act}'. Используй check | install | start | stop | sync_key | open_ui | set_prefer"}
+
+
+def _tool_setup(cfg, args):
+    action = str(args.get("action") or "check").strip().lower()
+    return upstream_gateway_action(action, args=args, cfg=cfg)
 
 
 TOOLS = [
@@ -1519,9 +2019,9 @@ TOOLS = [
     },
     {
         "name": "freellmapi_setup",
-        "desc": "Установка и запуск оригинального Node.js шлюза github.com/tashfeenahmed/freellmapi в data/freellmapi (check | install | start | stop)",
+        "desc": "Установка, запуск и синхронизация ключа оригинального Node.js шлюза github.com/tashfeenahmed/freellmapi в data/freellmapi (check | install | start | stop | sync_key)",
         "params": {
-            "action": ("string", "check | install | start | stop"),
+            "action": ("string", "check | install | start | stop | sync_key"),
         },
         "required": ["action"],
         "fn": _tool_setup,

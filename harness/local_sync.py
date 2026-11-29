@@ -229,7 +229,7 @@ def sync_local_sources(cfg, fmod):
                     "Content-Type": "application/json",
                     "Accept": "application/json",
                 },
-                body=json.dumps({
+                data=json.dumps({
                     "name": adm.get("name") or "localharness",
                     "rpm_limit": int(adm.get("rpm_limit") if adm.get("rpm_limit") is not None else 1000),
                     "rpd_limit": int(adm.get("rpd_limit") if adm.get("rpd_limit") is not None else 100000),
@@ -276,7 +276,7 @@ def sync_local_sources(cfg, fmod):
                 "POST",
                 endpoint,
                 headers={"Content-Type": "application/json", "Accept": "application/json"},
-                body=json.dumps({"name": reg.get("name") or "localharness", "daily_drip": int(reg.get("daily_drip") or 100000)}).encode("utf-8"),
+                data=json.dumps({"name": reg.get("name") or "localharness", "daily_drip": int(reg.get("daily_drip") or 100000)}).encode("utf-8"),
                 timeout=6.0,
                 max_bytes=65536,
             )

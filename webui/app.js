@@ -8995,6 +8995,60 @@ function renderFreeLLMPage(uData, mData) {
       }
     }
   }
+
+  const up = (uData && uData.upstream) || {};
+  const upPanel = $('#flUpstreamPanel');
+  if (upPanel) {
+    const pill = $('#flUpstreamPill');
+    const desc = $('#flUpstreamDesc');
+    const bInst = $('#flUpInstallBtn');
+    const bStart = $('#flUpStartBtn');
+    const bStop = $('#flUpStopBtn');
+    const aOpen = $('#flUpOpenLink');
+    const bSync = $('#flUpSyncKeyBtn');
+    const prefChk = $('#flUpPreferChk');
+    const installed = Boolean(up.installed && up.built);
+    const running = Boolean(up.running);
+    const ready = Boolean(up.ready);
+    const dashUrl = up.dashboard_url || 'http://127.0.0.1:3001';
+    if (aOpen) aOpen.href = dashUrl;
+    if (pill) {
+      if (running && ready) {
+        pill.className = 'mm-state-pill loaded';
+        pill.textContent = '● активен (' + (up.ready_upstreams || 1) + ' провайдеров)';
+      } else if (running) {
+        pill.className = 'mm-state-pill disk';
+        pill.textContent = '◐ :3001 запущен (добавь ключи в :3001)';
+      } else if (installed) {
+        pill.className = 'mm-state-pill';
+        pill.textContent = '○ установлен (не запущен)';
+      } else {
+        pill.className = 'mm-state-pill';
+        pill.textContent = '○ не установлен';
+      }
+    }
+    if (desc) {
+      const parts = [];
+      parts.push(running ? ('Шлюз ' + dashUrl + (up.version ? (' v' + up.version) : '')) : ('Папка: ' + (up.target_dir || 'data/freellmapi')));
+      if (up.api_key_set) parts.push('ключ: ' + (up.api_key_masked || 'freellmapi-…'));
+      else if (running) parts.push('нажмите «Забрать ключ»');
+      if (running && !ready) {
+        parts.push(up.ready_reason === 'no_upstreams_configured'
+          ? 'в дашборде :3001 ещё нет ключей'
+          : ('состояние: ' + (up.ready_reason || 'ожидание')));
+      }
+      if (!up.node_installed) parts.push('Node.js не найден');
+      desc.textContent = parts.join(' · ');
+    }
+    if (bInst) bInst.hidden = installed;
+    if (bStart) {
+      bStart.hidden = running;
+      bStart.disabled = !up.node_installed && !installed;
+    }
+    if (bStop) bStop.hidden = !running;
+    if (bSync) bSync.hidden = !running;
+    if (prefChk) prefChk.checked = up.prefer_upstream_gateway !== false;
+  }
 }
 
 let flClipTimer = null;
@@ -9088,6 +9142,41 @@ $('#flLocalClipWatch')?.addEventListener('change', (e) => {
 });
 
 $('#flRefreshBtn')?.addEventListener('click', () => refreshFreeLLMPage());
+
+async function runUpstreamAction(action, payload) {
+  const btns = ['#flUpInstallBtn', '#flUpStartBtn', '#flUpStopBtn', '#flUpSyncKeyBtn'];
+  btns.forEach((sel) => { const el = $(sel); if (el) el.disabled = true; });
+  try {
+    const res = await fetch('/api/freellmapi/upstream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, ...(payload || {}) }),
+    }).then((r) => r.json());
+    if (!res.ok) {
+      pushNotice(res.error || ('Ошибка действия ' + action), 'bad');
+      return res;
+    }
+    if (action === 'install') pushNotice('Шлюз :3001 установлен и собран!', 'ok');
+    else if (action === 'start') pushNotice('Шлюз :3001 запущен' + (res.synced_key ? ' и ключ синхронизирован!' : '!'), 'ok');
+    else if (action === 'stop') pushNotice(res.note || 'Шлюз :3001 остановлен', 'ok');
+    else if (action === 'sync_key') pushNotice('Единый ключ ' + (res.masked_key || '') + ' привязан к LocalHarness!', 'ok');
+    await refreshState();
+    await refreshFreeLLMPage();
+    return res;
+  } catch (err) {
+    pushNotice('Ошибка шлюза :3001: ' + (err.message || err), 'bad');
+  } finally {
+    btns.forEach((sel) => { const el = $(sel); if (el) el.disabled = false; });
+  }
+}
+
+$('#flUpInstallBtn')?.addEventListener('click', () => runUpstreamAction('install'));
+$('#flUpStartBtn')?.addEventListener('click', () => runUpstreamAction('start'));
+$('#flUpStopBtn')?.addEventListener('click', () => runUpstreamAction('stop'));
+$('#flUpSyncKeyBtn')?.addEventListener('click', () => runUpstreamAction('sync_key'));
+$('#flUpPreferChk')?.addEventListener('change', (e) => {
+  runUpstreamAction('set_prefer', { prefer: Boolean(e.target.checked) });
+});
 $('#flUseInChatBtn')?.addEventListener('click', async () => {
   const st = stateCache || {};
   const target = (st.provider_models && st.provider_models.freellmapi) || 'auto';
