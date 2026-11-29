@@ -413,6 +413,23 @@ def test_freellmapi_server_endpoints_and_provider_switching(isolated_freellmapi_
         dotenv_path.write_text("CEREBRAS_API_KEY=csk-dotenv-key-999\n", encoding="utf-8")
         listed = requests.post(f"{base}/api/freellmapi/keys", json={"action": "list"}, timeout=5).json()
         assert any(k["provider"] == "cerebras" and str(k["source"]).startswith("dotenv:") for k in listed["keys"])
+
+        # Custom third-party OpenAI-compatible gateway added cleanly to pool works both explicitly & in model discovery
+        add_custom = requests.post(
+            f"{base}/api/freellmapi/keys",
+            json={
+                "action": "add",
+                "provider": "mygw",
+                "base_url": "https://custom-gw.local/v1",
+                "api_key": "sk-custom-gw-123",
+                "models": {"coder": "custom-coder-480b"},
+                "extra_models": ["custom-flagship-x"],
+            },
+            timeout=5,
+        ).json()
+        assert add_custom["ok"] is True
+        mods2 = requests.get(f"{base}/api/freellmapi/models", timeout=5).json()
+        assert "mygw/custom-flagship-x" in mods2["models"]
     finally:
         srv.shutdown()
         srv.server_close()

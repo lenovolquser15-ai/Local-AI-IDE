@@ -468,7 +468,7 @@ def _collect_entries(cfg=None, provider_filter=""):
     entries = []
     pf = str(provider_filter or "").strip().lower()
 
-    def _add(prov_id, api_key, label="", base_url="", model="", priority=None, source="pool"):
+    def _add(prov_id, api_key, label="", base_url="", model="", priority=None, source="pool", models=None, extra_models=None):
         pid = str(prov_id or "").strip().lower()
         key = str(api_key or "").strip()
         if not pid or not key:
@@ -480,15 +480,20 @@ def _collect_entries(cfg=None, provider_filter=""):
             return
         seen.add(dedup)
         meta = _CATALOG_BY_ID.get(pid) or {}
+        merged_models = dict(meta.get("models") or {})
+        if isinstance(models, dict):
+            merged_models.update({str(k): str(v) for k, v in models.items() if k and v})
+        ext_list = [str(m).strip() for m in (extra_models or []) if str(m).strip()]
         entries.append({
             "id": _key_id(pid, key),
             "provider": pid,
-            "provider_name": meta.get("name") or pid,
+            "provider_name": label or meta.get("name") or pid,
             "label": label or meta.get("name") or pid,
             "api_key": key,
             "masked_key": _mask_key(key),
             "base_url": (base_url or meta.get("base_url") or "").rstrip("/"),
-            "models": dict(meta.get("models") or {}),
+            "models": merged_models,
+            "extra_models": ext_list,
             "custom_model": str(model or "").strip(),
             "extra_headers": dict(meta.get("extra_headers") or {}),
             "priority": int(priority if priority is not None else meta.get("priority", 60)),
@@ -506,6 +511,8 @@ def _collect_entries(cfg=None, provider_filter=""):
             model=row.get("model") or "",
             priority=row.get("priority"),
             source="pool",
+            models=row.get("models"),
+            extra_models=row.get("extra_models"),
         )
 
     dotenv_vars = _read_dotenv_env_vars()
@@ -567,16 +574,22 @@ def _detect_upstream_gateway(cfg=None):
     return {"alive": False, "url": gw_url, "models": [], "api_key": gw_key}
 
 
-def _infer_provider_for_model(model_str):
-    """Infer target provider from either 'provider/model' or bare model name heuristics."""
+def _infer_provider_for_model(model_str, entries=None):
+    """Infer target provider from 'provider/model', configured pool entries, or bare model heuristics."""
     raw = str(model_str or "").strip()
     if not raw or raw.lower().startswith("auto"):
         return ""
+    known_provs = {e["provider"] for e in (entries or []) if e.get("provider")}
     if "/" in raw:
         pref = raw.split("/", 1)[0].lower()
-        if pref in _CATALOG_BY_ID:
+        if pref in _CATALOG_BY_ID or pref in known_provs:
             return pref
     low = raw.lower()
+    for e in (entries or []):
+        cand_models = [e.get("custom_model") or ""] + list((e.get("models") or {}).values()) + list(e.get("extra_models") or [])
+        cand_models += list((_MODEL_DISCOVER.get(e["id"]) or {}).get("models") or [])
+        if any(str(cm).strip().lower() == low for cm in cand_models if cm):
+            return e["provider"]
     if ":free" in low or low.startswith("openrouter/"):
         return "openrouter"
     if low.startswith("gemini-"):
@@ -733,7 +746,8 @@ def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", tr
         else:
             candidates = ready or entries
 
-    target_prov = _infer_provider_for_model(req_model) if not is_auto else ""
+    known_provs = {e["provider"] for e in entries if e.get("provider")}
+    target_prov = _infer_provider_for_model(req_model, entries=entries) if not is_auto else ""
     if target_prov:
         candidates = sorted(candidates, key=lambda e: (0 if e["provider"] == target_prov else 1, e["priority"]))
 
@@ -808,7 +822,8 @@ def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", tr
             _COOLDOWNS[entry["id"]] = time.time() + cooldown
 
         # Explicit provider/model shouldn't silently run a completely unrelated provider unless model had no prefix
-        if not is_auto and "/" in req_model and req_model.split("/", 1)[0].lower() in _CATALOG_BY_ID:
+        req_pref = req_model.split("/", 1)[0].lower() if "/" in req_model else ""
+        if not is_auto and req_pref and (req_pref in _CATALOG_BY_ID or req_pref in known_provs):
             if not any(e["provider"] == target_prov and e["id"] != entry["id"] for e in candidates[idx + 1:]):
                 break
 
@@ -861,8 +876,8 @@ def _available_proxy_models(cfg=None, include_live=False, force_refresh=False):
             if mid not in seen:
                 seen.add(mid)
                 models.append({"id": mid, "object": "model", "owned_by": entry["provider"]})
-        for m_name in (entry.get("models") or {}).values():
-            mid = f"{entry['provider']}/{m_name}"
+        for m_name in list((entry.get("models") or {}).values()) + list(entry.get("extra_models") or []):
+            mid = f"{entry['provider']}/{m_name}" if not str(m_name).startswith(entry["provider"] + "/") else str(m_name)
             if mid not in seen:
                 seen.add(mid)
                 models.append({"id": mid, "object": "model", "owned_by": entry["provider"]})
@@ -1072,7 +1087,7 @@ for _p in PROVIDERS_CATALOG:
         _ENV_VAR_TO_PROVIDER[_ev.upper()] = _p["id"]
 
 
-def _upsert_pool_key(prov, api_key, base_url="", model="", label="", priority=None):
+def _upsert_pool_key(prov, api_key, base_url="", model="", label="", priority=None, models=None, extra_models=None):
     prov = str(prov or "").strip().lower()
     api_key = str(api_key or "").strip()
     if not prov or prov == "auto":
@@ -1083,21 +1098,26 @@ def _upsert_pool_key(prov, api_key, base_url="", model="", label="", priority=No
         return None, "Нужен API-ключ и провайдер (или узнаваемый префикс gsk_/csk-/AIza/sk-or-/nvapi-/hf_/ghp_)"
     if not resolved_base:
         return None, f"Неизвестный провайдер '{prov}': укажи base_url или выбери провайдера из списка"
+    row_obj = {
+        "id": _key_id(prov, api_key),
+        "provider": prov,
+        "api_key": api_key,
+        "label": str(label or (meta["name"] if meta else prov)),
+        "base_url": resolved_base,
+        "model": str(model or "").strip(),
+        "priority": int(priority or (meta["priority"] if meta else 50)),
+        "enabled": True,
+        "added_at": int(time.time()),
+    }
+    if isinstance(models, dict) and models:
+        row_obj["models"] = {str(k): str(v) for k, v in models.items() if k and v}
+    if isinstance(extra_models, list) and extra_models:
+        row_obj["extra_models"] = [str(m).strip() for m in extra_models if str(m).strip()]
     with _LOCK:
         pool = _load_pool()
-        kid = _key_id(prov, api_key)
+        kid = row_obj["id"]
         pool["keys"] = [k for k in (pool.get("keys") or []) if _key_id(k.get("provider"), k.get("api_key")) != kid]
-        pool["keys"].append({
-            "id": kid,
-            "provider": prov,
-            "api_key": api_key,
-            "label": str(label or (meta["name"] if meta else prov)),
-            "base_url": resolved_base,
-            "model": str(model or "").strip(),
-            "priority": int(priority or (meta["priority"] if meta else 50)),
-            "enabled": True,
-            "added_at": int(time.time()),
-        })
+        pool["keys"].append(row_obj)
         _save_pool(pool)
         _COOLDOWNS.pop(kid, None)
         _MODEL_DISCOVER.pop(kid, None)
@@ -1129,6 +1149,8 @@ def _tool_keys(cfg, args):
             model=args.get("model") or "",
             label=args.get("label") or "",
             priority=args.get("priority"),
+            models=args.get("models"),
+            extra_models=args.get("extra_models"),
         )
         if err:
             return {"ok": False, "error": err}
