@@ -170,9 +170,9 @@
     {
       "id": "freellmapi",
       "name": "freellmapi",
-      "version": "1.0",
+      "version": "1.1",
       "author": "LocalHarness Core Team (Авторский)",
-      "desc": "Авторский плагин бесплатных токенов на базе tashfeenahmed/freellmapi: агрегатор free-tier провайдеров (Groq, Cerebras, Gemini, OpenRouter :free, Mistral, GitHub Models, NVIDIA NIM, SambaNova, HuggingFace), авто-failover при 429 и встроенный локальный OpenAI-совместимый шлюз.",
+      "desc": "Авторский плагин бесплатных токенов на базе tashfeenahmed/freellmapi: нативная интеграция в LocalHarness (режимы auto / auto:coder / auto:smart / auto:fast / auto:balanced и выбор любой модели), авто-ротация провайдеров с 429 failover и полноценная работа агента с файлами ПК.",
       "file": "freellmapi.py",
       "tools": [
         "freellmapi_status",
@@ -184,7 +184,7 @@
       ],
       "vt_status": "clean",
       "vt_score": "0/72",
-      "sha256": "2658bd77672f9694ac1c776b9e14b081eda0bdf0ec64ab1aba72dcdd0371c8d7",
+      "sha256": "17451077faad61b808d977e14a8a6788b890ba95859a9a6c0a8f0123262a1770",
       "tags": [
         "бесплатные токены",
         "freellmapi",

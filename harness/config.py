@@ -31,6 +31,12 @@ DEFAULTS = {
             "api_key": "strata",
             "autostart": False,
         },
+        "freellmapi": {
+            "label": "FreeLLMAPI (Бесплатно)",
+            "base_url": "http://127.0.0.1:7788/api/freellmapi/v1",
+            "api_key": "freellmapi-local",
+            "autostart": False,
+        },
     },
     "workspace": "",
     "workspace_enabled": False,

@@ -887,6 +887,23 @@ class Agent:
                                         stream_cb=_smart_delta, stats_cb=self._speed, reason_cb=pump.feed,
                                         stop=self.bridge.stop)
                 pump.flush()
+                route = getattr(self.llm, "last_route", None) or {}
+                if route and self.cfg.get("provider") == "freellmapi":
+                    rkey = (route.get("provider") or "", route.get("raw_model") or route.get("model") or "")
+                    prev_rkey = getattr(self, "_last_route_key", None)
+                    fail_n = int(route.get("failovers") or 0)
+                    if rkey != prev_rkey or fail_n > 0:
+                        self._last_route_key = rkey
+                        pname = route.get("provider_name") or route.get("provider") or "FreeLLMAPI"
+                        mname = route.get("raw_model") or route.get("model") or ""
+                        strat = route.get("strategy") or ""
+                        if prev_rkey is None and fail_n == 0:
+                            txt = "FreeLLMAPI: %s · %s%s" % (pname, mname, (" (%s)" % strat) if strat else "")
+                        elif fail_n > 0:
+                            txt = "FreeLLMAPI failover → %s · %s (переключено попыток: %d)" % (pname, mname, fail_n)
+                        else:
+                            txt = "FreeLLMAPI автосмена → %s · %s" % (pname, mname)
+                        self.bridge.emit({"type": "notice", "text": txt})
                 thought = (raw.get("reasoning") or "").strip()
                 if thought:
                     self.bridge.emit({"type": "thinking", "text": _short(thought, 8000), "chars": len(thought)})
@@ -896,15 +913,23 @@ class Agent:
                     self.bridge.emit({"type": "stopped"})
                     stopped = True
                     break
-                if protocol == "native" and self.cfg.get("tool_protocol", "auto") == "auto":
+                err_str = str(exc)
+                err_low = err_str.lower()
+                is_freellm_infra = (
+                    self.cfg.get("provider") == "freellmapi"
+                    and ("нет ни одного" in err_low or "добавьте ключ" in err_low or "ответили ошибкой" in err_low)
+                    and "tool" not in err_low
+                    and "не поддерживает" not in err_low
+                )
+                if protocol == "native" and self.cfg.get("tool_protocol", "auto") == "auto" and not is_freellm_infra:
                     self.bridge.emit({"type": "notice",
-                                      "text": "нативные инструменты не прошли (%s) — перехожу на JSON-протокол" % _short(str(exc), 200)})
+                                      "text": "нативные инструменты не прошли (%s) — перехожу на JSON-протокол" % _short(err_str, 200)})
                     protocol = "json"
                     messages[0]["content"] = self._system(protocol)
                     continue
-                self.bridge.emit({"type": "error", "text": str(exc)})
+                self.bridge.emit({"type": "error", "text": err_str})
                 answer = ""
-                failure = str(exc)
+                failure = err_str
                 stopped = True
                 break
             content = raw.get("content") or ""
@@ -1076,7 +1101,11 @@ class Agent:
                 # Если модель в native-режиме проигнорировала tools и начала писать советы текстом —
                 # переключаем её на прямой XML/JSON протокол, с которым даже 2B справляется без промахов!
                 effective_proto = protocol
-                if protocol == "native" and (self.llm.is_compact_model(self.llm.model) or "abliterated" in str(self.llm.model or "").lower()):
+                if protocol == "native" and (
+                    self.llm.is_compact_model(self.llm.model)
+                    or "abliterated" in str(self.llm.model or "").lower()
+                    or self.cfg.get("provider") == "freellmapi"
+                ):
                     self._switch_to_json_protocol = True
                     effective_proto = "json"
                 if effective_proto == "json":
@@ -1325,6 +1354,9 @@ class Agent:
         rounds_done = self.rounds + (1 if self.goal_state else 0)
         done = {"type": "done", "text": answer, "steps": total_steps, "protocol": protocol,
                 "speed": self.speed, "rounds": rounds_done}
+        route = getattr(self.llm, "last_route", None) or {}
+        if route:
+            done["route"] = dict(route)
         if changes_summary and (changes_summary.get("files_changed", 0) > 0 or self.goal):
             done["changes"] = changes_summary
         if self.goal:
@@ -1352,4 +1384,4 @@ class Agent:
             pass
         self.bridge.emit(done)
         return {"answer": answer, "steps": total_steps, "messages": messages[1:], "protocol": protocol,
-                "speed": self.speed, "goal": self.goal_state}
+                "speed": self.speed, "goal": self.goal_state, "route": route}

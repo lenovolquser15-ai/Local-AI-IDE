@@ -3172,6 +3172,131 @@ html[data-theme="light"] .cbench-cnt {
   border-color: var(--accent);
   color: var(--accent-soft);
 }
+.mm-free-bar {
+  margin: 4px 0 6px;
+  padding: 8px 9px;
+  background: var(--layer-1);
+  border: 1px solid var(--l1);
+  border-radius: var(--r-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.mm-free-badge {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(34, 197, 94, .14);
+  color: var(--ok-soft);
+  border: 1px solid rgba(34, 197, 94, .3);
+  cursor: pointer;
+}
+.mm-free-badge.bad {
+  background: rgba(245, 158, 11, .16);
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, .35);
+}
+.mm-free-tokens {
+  font-size: 11px;
+  color: var(--text-3);
+  font-family: var(--mono);
+}
+.mm-free-strats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.mm-free-pill {
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--layer-2, rgba(255, 255, 255, .04));
+  border: 1px solid var(--l1);
+  color: var(--text-2);
+  cursor: pointer;
+}
+.mm-free-pill:hover {
+  border-color: var(--accent);
+  color: var(--accent-soft);
+}
+.mm-free-pill.on {
+  background: rgba(99, 102, 241, .18);
+  border-color: var(--accent);
+  color: var(--accent-soft);
+  font-weight: 600;
+}
+.mm-free-custom {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.mm-free-custom input {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  height: 26px;
+}
+.mm-free-keybox {
+  padding-top: 6px;
+  border-top: 1px dashed var(--l1);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mm-free-keyrow {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.mm-free-keyrow select,
+.mm-free-keyrow input {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  height: 26px;
+}
+.mm-free-link {
+  font-size: 11px;
+  color: var(--accent-soft);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.mm-free-link:hover {
+  text-decoration: underline;
+}
+.mm-free-keylist {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 110px;
+  overflow-y: auto;
+}
+.mm-free-keyitem {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-2);
+  padding: 3px 6px;
+  background: rgba(0, 0, 0, .18);
+  border-radius: 6px;
+}
+.mm-free-keyitem .mm-free-del {
+  margin-left: auto;
+  padding: 1px 6px;
+  font-size: 10.5px;
+  border-radius: 5px;
+  background: transparent;
+  border: 1px solid var(--l1);
+  color: var(--text-3);
+  cursor: pointer;
+}
+.mm-free-keyitem .mm-free-del:hover {
+  color: #f87171;
+  border-color: rgba(248, 113, 113, .5);
+}
 
 /* LM Studio Load Modal */
 .lms-load-modal {

@@ -1118,7 +1118,15 @@ function render(ev, replayed) {
     }
     case 'done': {
       closeDive();
-      finishAnswer(md(ev.text), 'модель · ' + (ev.protocol === 'json' ? 'без tool_use' : 'native'), ev.text);
+      let doneLabel = 'модель · ' + (ev.protocol === 'json' ? 'без tool_use' : 'native');
+      if (ev.route && (ev.route.provider_name || ev.route.provider || ev.route.raw_model)) {
+        const rProv = ev.route.provider_name || ev.route.provider || '';
+        const rMod = ev.route.raw_model || ev.route.model || '';
+        const failN = Number(ev.route.failovers || 0);
+        doneLabel += ' · ' + [rProv, rMod].filter(Boolean).join(' / ')
+          + (failN > 0 ? (' (failover ×' + failN + ')') : '');
+      }
+      finishAnswer(md(ev.text), doneLabel, ev.text);
       const effChanges = _effectiveTurnChanges(ev.changes);
       if ((effChanges && effChanges.files_changed > 0) || ev.goal) {
         renderChangesSummaryBar(effChanges, ev.goal, ev.steps, ev.rounds);
@@ -1438,6 +1446,191 @@ function renderModelMenu(st) {
     }
   }
 
+  const freeBar = $('#mmFreeBar');
+  if (freeBar) {
+    const isFree = st.provider === 'freellmapi';
+    freeBar.hidden = !isFree;
+    if (isFree) {
+      const fl = ps.freellmapi || {};
+      const keysCount = Number(fl.keys_count || 0);
+      const keysChip = $('#mmFreeKeysChip');
+      if (keysChip) {
+        keysChip.textContent = keysCount > 0 ? ('🔑 Ключей: ' + keysCount) : '🔑 Нет ключей';
+        keysChip.classList.toggle('bad', keysCount === 0);
+      }
+      const tokChip = $('#mmFreeTokensChip');
+      const totTok = Number((fl.usage && fl.usage.total_tokens) || 0);
+      if (tokChip) tokChip.textContent = totTok > 0 ? ('токенов: ' + totTok.toLocaleString('ru-RU')) : '';
+
+      const stratsBox = $('#mmFreeStrats');
+      if (stratsBox) {
+        const stratMeta = [
+          ['auto', 'авто', 'Автоподбор по задаче + failover'],
+          ['auto:coder', 'код', 'Упор на код и правку файлов'],
+          ['auto:smart', 'умная', 'Сильные рассуждающие модели'],
+          ['auto:fast', 'быстрая', 'Минимальная задержка (Groq/Cerebras)'],
+          ['auto:balanced', 'баланс', 'Ровный баланс скорости и качества'],
+        ];
+        stratsBox.innerHTML = '';
+        stratMeta.forEach(([sid, slabel, stip]) => {
+          const sb = node('button', 'mm-free-pill' + (sid === currentModel ? ' on' : ''), esc(sid + ' · ' + slabel));
+          sb.type = 'button';
+          sb.title = stip;
+          sb.onclick = async () => {
+            $('#model').value = sid;
+            setModelMenu(false);
+            await patchConfig('model', sid);
+          };
+          stratsBox.appendChild(sb);
+        });
+      }
+
+      const customInp = $('#mmFreeCustomModel');
+      const customBtn = $('#mmFreeCustomUseBtn');
+      if (customInp && document.activeElement !== customInp && currentModel && !String(currentModel).startsWith('auto')) {
+        customInp.value = currentModel;
+      }
+      const applyCustomModel = async () => {
+        const val = (customInp && customInp.value ? customInp.value.trim() : '');
+        if (!val) return;
+        setModelMenu(false);
+        await patchConfig('model', val);
+      };
+      if (customBtn) customBtn.onclick = applyCustomModel;
+      if (customInp) {
+        customInp.onkeydown = (e) => {
+          if (e.key === 'Enter') { e.preventDefault(); applyCustomModel(); }
+        };
+      }
+
+      const keyBox = $('#mmFreeKeyBox');
+      const keyToggle = $('#mmFreeKeysToggleBtn');
+      const toggleKeys = () => {
+        if (!keyBox) return;
+        keyBox.dataset.userToggled = '1';
+        keyBox.hidden = !keyBox.hidden;
+      };
+      if (keyBox && keyBox.dataset.userToggled !== '1') {
+        keyBox.hidden = keysCount > 0;
+      }
+      if (keyToggle) keyToggle.onclick = toggleKeys;
+      if (keysChip) keysChip.onclick = toggleKeys;
+
+      const provSignups = {
+        groq: 'https://console.groq.com/keys',
+        cerebras: 'https://cloud.cerebras.ai/',
+        gemini: 'https://aistudio.google.com/apikey',
+        openrouter: 'https://openrouter.ai/settings/keys',
+        mistral: 'https://console.mistral.ai/api-keys/',
+        github: 'https://github.com/settings/tokens',
+        nvidia: 'https://build.nvidia.com/',
+        sambanova: 'https://cloud.sambanova.ai/apis',
+        huggingface: 'https://huggingface.co/settings/tokens',
+      };
+      const kProvSel = $('#mmFreeKeyProv');
+      const kSignup = $('#mmFreeKeySignup');
+      if (kProvSel && kSignup) {
+        kSignup.href = provSignups[kProvSel.value] || 'https://console.groq.com/keys';
+        kProvSel.onchange = () => {
+          kSignup.href = provSignups[kProvSel.value] || 'https://console.groq.com/keys';
+        };
+      }
+
+      const keyList = $('#mmFreeKeyList');
+      if (keyList) {
+        keyList.innerHTML = '';
+        (fl.keys || []).forEach((k) => {
+          const item = node('div', 'mm-free-keyitem',
+            '<span><strong>' + esc(k.provider) + '</strong> · ' + esc(k.masked_key || '') + '</span>'
+            + (k.cooling_down_sec > 0 ? '<span class="mm-state-pill disk">429 ' + k.cooling_down_sec + 'с</span>' : ''));
+          if (k.source === 'pool' && k.id) {
+            const delBtn = node('button', 'mm-free-del', '✕');
+            delBtn.type = 'button';
+            delBtn.title = 'Удалить ключ из пула';
+            delBtn.onclick = async () => {
+              await fetch('/api/freellmapi/keys', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'remove', id: k.id }),
+              });
+              await refreshState();
+            };
+            item.appendChild(delBtn);
+          }
+          keyList.appendChild(item);
+        });
+      }
+
+      const saveBtn = $('#mmFreeKeySaveBtn');
+      if (saveBtn) {
+        saveBtn.onclick = async () => {
+          const prov = kProvSel ? kProvSel.value : 'groq';
+          const inp = $('#mmFreeKeyInput');
+          const apiKey = inp ? inp.value.trim() : '';
+          if (!apiKey) return;
+          saveBtn.disabled = true;
+          try {
+            const r = await fetch('/api/freellmapi/keys', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action: 'add', provider: prov, api_key: apiKey }),
+            });
+            const data = await r.json();
+            if (!data.ok) {
+              pushNotice('Ключ FreeLLMAPI: ' + (data.error || 'ошибка'), 'bad');
+            } else {
+              if (inp) inp.value = '';
+              pushNotice('Ключ ' + prov + ' добавлен в FreeLLMAPI', 'ok');
+              await fetch('/api/freellmapi/models?refresh=1').catch(() => {});
+              await refreshState();
+            }
+          } finally {
+            saveBtn.disabled = false;
+          }
+        };
+      }
+
+      const testBtn = $('#mmFreeKeyTestBtn');
+      if (testBtn) {
+        testBtn.onclick = async () => {
+          testBtn.disabled = true;
+          try {
+            const r = await fetch('/api/freellmapi/keys', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action: 'test' }),
+            });
+            const data = await r.json();
+            if (!data.ok) {
+              pushNotice('Тест ключей: ' + (data.error || 'ошибка'), 'warn');
+            } else {
+              const summary = (data.results || [])
+                .map((x) => x.provider + ': ' + (x.alive ? ('OK (' + x.models_found + ' мод.)') : 'не отвечает'))
+                .join(' · ');
+              pushNotice('FreeLLMAPI ключи — ' + (summary || 'пусто'), 'ok');
+            }
+          } finally {
+            testBtn.disabled = false;
+          }
+        };
+      }
+
+      const refBtn = $('#mmFreeRefreshBtn');
+      if (refBtn) {
+        refBtn.onclick = async () => {
+          refBtn.disabled = true;
+          try {
+            await fetch('/api/freellmapi/models?refresh=1');
+            await fetch('/api/state?refresh=1').catch(() => {});
+            await refreshState();
+          } finally {
+            refBtn.disabled = false;
+          }
+        };
+      }
+    }
+  }
+
   const list = $('#mmModels');
   if (list) {
     const keepScroll = list.scrollTop;
@@ -1455,11 +1648,12 @@ function renderModelMenu(st) {
       const loadedCtxTxt = meta.loadedContextLength
         ? (meta.loadedContextLength >= 1024 ? Math.round(meta.loadedContextLength / 1024) + 'K' : meta.loadedContextLength)
         : '';
+      const freeProvPrefix = (st.provider === 'freellmapi' && String(m).includes('/')) ? String(m).split('/', 1)[0] : '';
       const stateBadge = st.provider === 'lmstudio'
         ? (isLoaded
             ? '<span class="mm-state-pill loaded" title="Модель загружена в видеопамять">● ' + esc(loadedCtxTxt || 'VRAM') + '</span>'
             : '<span class="mm-state-pill disk" title="Модель на диске (не загружена)">диск</span>')
-        : '';
+        : (freeProvPrefix ? '<span class="mm-state-pill disk" title="' + esc(m) + '">' + esc(freeProvPrefix) + '</span>' : '');
       const b = node('button', 'mm-model' + (on ? ' on' : ''),
         '<span class="mm-model-name">' + esc(shortModel(m)) + '</span>'
         + (vision.has(m) ? '<span class="mm-vision">vision</span>' : '')

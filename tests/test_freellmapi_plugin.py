@@ -12,8 +12,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from harness import agent as agent_mod
 from harness import config as config_mod
-from harness import netio, plugins, server, tools, virustotal
+from harness import netio, plugins, server, session as session_mod, tools, virustotal
 
 
 @pytest.fixture
@@ -29,6 +30,7 @@ def isolated_freellmapi_env(tmp_path, monkeypatch):
     monkeypatch.setattr(config_mod, "DATA_DIR", str(data_dir))
     monkeypatch.setattr(config_mod, "SESSION_DIR", str(sess_dir))
     monkeypatch.setattr(config_mod, "CONFIG_PATH", str(cfg_path))
+    monkeypatch.setattr(session_mod, "SESSION_DIR", str(sess_dir))
     monkeypatch.setattr(tools, "DATA_DIR", str(data_dir))
     monkeypatch.setenv("LH_NO_TOAST", "1")
 
@@ -41,6 +43,9 @@ def isolated_freellmapi_env(tmp_path, monkeypatch):
     mod = plugins.get_module("freellmapi")
     if mod:
         mod._COOLDOWNS.clear()
+        mod._MODEL_DISCOVER.clear()
+        mod._LAST_ROUTE.clear()
+        mod._ROTATE_COUNTER = 0
         mod._stop_builtin_proxy()
     return {"root": tmp_path, "data_dir": data_dir, "cfg": cfg, "mod": mod}
 
@@ -67,6 +72,9 @@ def test_freellmapi_plugin_loaded_and_clean(isolated_freellmapi_env):
     wk = plugins.workshop_catalog()
     entry = next((e for e in wk["entries"] if e["id"] == "freellmapi"), None)
     assert entry is not None and entry["vt_status"] == "clean"
+    assert entry["sha256"] == virustotal.sha256_of(code.encode("utf-8"))
+    with open(os.path.join(plugins.WORKSHOP_DIR, "freellmapi.py"), "r", encoding="utf-8") as fh:
+        assert fh.read() == code
 
 
 def test_freellmapi_providers_and_keys_crud(isolated_freellmapi_env):
@@ -185,6 +193,196 @@ def test_freellmapi_builtin_proxy_and_server_router(isolated_freellmapi_env, mon
 
         m_resp = requests.get(f"http://127.0.0.1:{port}/api/freellmapi/v1/models", timeout=5).json()
         assert any(m["id"] == "auto:smart" for m in m_resp["data"])
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_freellmapi_agent_auto_failover_and_explicit_pc_file_edits(isolated_freellmapi_env, monkeypatch):
+    """Verify Agent executes real PC file tools via FreeLLMAPI in both auto-failover and explicit-model (with XML fallback) modes."""
+    cfg = isolated_freellmapi_env["cfg"]
+    work_dir = isolated_freellmapi_env["root"] / "work"
+    plugins.call("freellmapi_keys", cfg, {"action": "add", "provider": "groq", "api_key": "gsk_agent_key"})
+    plugins.call("freellmapi_keys", cfg, {"action": "add", "provider": "cerebras", "api_key": "csk_agent_key"})
+
+    cfg["provider"] = "freellmapi"
+    cfg["model"] = "auto"
+    cfg["tool_protocol"] = "auto"
+    config_mod.save(cfg)
+
+    seen_calls = []
+
+    def fake_request(method, url, headers=None, body=None, timeout=30.0, max_bytes=1024):
+        if method != "POST":
+            return {"status": 404, "text": "", "body": b""}
+        payload = json.loads(body.decode("utf-8"))
+        seen_calls.append((url, payload.get("model"), bool(payload.get("tools")), len(payload.get("messages") or [])))
+        msgs = payload.get("messages") or []
+        has_tool_result = any(m.get("role") == "tool" for m in msgs)
+
+        # Scenario A (auto mode): first step hits Groq 429 -> failovers to Cerebras -> calls write_file on PC
+        if payload.get("model") != "llama-3.1-8b-instant":
+            if "groq.com" in url and not has_tool_result:
+                return {"status": 429, "text": '{"error":"rate limit"}', "body": b""}
+            if not has_tool_result:
+                return {
+                    "status": 200,
+                    "text": json.dumps({
+                        "id": "cmpl-auto-1",
+                        "model": payload.get("model"),
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_write_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "write_file",
+                                        "arguments": json.dumps({
+                                            "path": "hello_auto.py",
+                                            "content": "print('auto pc edit')\n",
+                                        }),
+                                    },
+                                }],
+                            },
+                            "finish_reason": "tool_calls",
+                        }],
+                        "usage": {"prompt_tokens": 20, "completion_tokens": 12, "total_tokens": 32},
+                    }),
+                    "body": b"",
+                }
+            return {
+                "status": 200,
+                "text": json.dumps({
+                    "id": "cmpl-auto-2",
+                    "model": payload.get("model"),
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "Создал hello_auto.py на диске."}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 25, "completion_tokens": 8, "total_tokens": 33},
+                }),
+                "body": b"",
+            }
+
+        # Scenario B (explicit custom model without native tool_use): rejects `tools`, succeeds in JSON/XML mode
+        if payload.get("tools"):
+            return {"status": 400, "text": '{"error":{"message":"Tool use is not supported for this model"}}', "body": b""}
+        has_tool_obs = any("[write_file]" in str(m.get("content") or "") for m in msgs if m.get("role") == "user")
+        if not has_tool_obs:
+            xml_call = "<write_file>\n<path>custom_model.txt</path>\n<content>created by explicit model</content>\n</write_file>"
+            return {
+                "status": 200,
+                "text": json.dumps({
+                    "id": "cmpl-exp-1",
+                    "model": "llama-3.1-8b-instant",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": xml_call}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 15, "completion_tokens": 14, "total_tokens": 29},
+                }),
+                "body": b"",
+            }
+        return {
+            "status": 200,
+            "text": json.dumps({
+                "id": "cmpl-exp-2",
+                "model": "llama-3.1-8b-instant",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Готово, custom_model.txt записан."}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 18, "completion_tokens": 6, "total_tokens": 24},
+            }),
+            "body": b"",
+        }
+
+    monkeypatch.setattr(netio, "request", fake_request)
+
+    class _CollectBridge(agent_mod.Bridge):
+        def __init__(self):
+            super().__init__()
+            self.events = []
+
+        def emit(self, event):
+            self.events.append(event)
+
+    sid_a = session_mod.create(title="auto test", workspace=str(work_dir))
+    bridge_a = _CollectBridge()
+    res_a = agent_mod.Agent(cfg, bridge_a, sid_a).run("Создай файл hello_auto.py")
+    assert (work_dir / "hello_auto.py").read_text(encoding="utf-8") == "print('auto pc edit')\n"
+    assert res_a["route"]["provider"] == "cerebras"
+    assert any(ev.get("type") == "done" and ev.get("route", {}).get("provider") == "cerebras" for ev in bridge_a.events)
+    assert any(ev.get("type") == "notice" and "failover" in (ev.get("text") or "").lower() for ev in bridge_a.events)
+
+    # Clear cooldown and switch to an explicit model that rejects OpenAI tools
+    isolated_freellmapi_env["mod"]._COOLDOWNS.clear()
+    cfg["model"] = "groq/llama-3.1-8b-instant"
+    config_mod.save(cfg)
+
+    sid_b = session_mod.create(title="explicit test", workspace=str(work_dir))
+    bridge_b = _CollectBridge()
+    res_b = agent_mod.Agent(cfg, bridge_b, sid_b).run("Создай custom_model.txt")
+    assert (work_dir / "custom_model.txt").read_text(encoding="utf-8") == "created by explicit model"
+    assert res_b["protocol"] == "json"
+    assert res_b["route"]["provider"] == "groq"
+    assert res_b["route"]["raw_model"] == "llama-3.1-8b-instant"
+
+
+def test_freellmapi_server_endpoints_and_provider_switching(isolated_freellmapi_env, monkeypatch):
+    cfg = isolated_freellmapi_env["cfg"]
+    cfg["provider"] = "lmstudio"
+    cfg["model"] = "qwen3.5-4b"
+    config_mod.save(cfg)
+
+    def fake_request(method, url, headers=None, body=None, timeout=30.0, max_bytes=1024):
+        if method == "GET" and url.endswith("/models") and "groq.com" in url:
+            return {"status": 200, "text": json.dumps({"data": [{"id": "llama-3.3-70b-versatile"}, {"id": "openai/gpt-oss-120b"}]}), "body": b""}
+        if method == "POST" and "groq.com" in url:
+            return {
+                "status": 200,
+                "text": json.dumps({
+                    "id": "cmpl-srv-1",
+                    "model": "llama-3.3-70b-versatile",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "Server OK"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+                }),
+                "body": b"",
+            }
+        return {"status": 404, "text": "", "body": b""}
+
+    monkeypatch.setattr(netio, "request", fake_request)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        # Switch lmstudio -> freellmapi should default model to "auto"
+        r1 = requests.post(f"{base}/api/config", json={"config": {"provider": "freellmapi"}}, timeout=5).json()
+        assert r1["ok"] is True
+        assert r1["config"]["provider"] == "freellmapi"
+        assert r1["config"]["model"] == "auto"
+
+        # Add key via UI endpoint
+        k_add = requests.post(f"{base}/api/freellmapi/keys", json={"action": "add", "provider": "groq", "api_key": "gsk_ui_test_123456"}, timeout=5).json()
+        assert k_add["ok"] is True and k_add["provider"] == "groq"
+
+        # Live models discovery endpoint
+        mods = requests.get(f"{base}/api/freellmapi/models?refresh=1", timeout=5).json()
+        assert mods["ok"] is True
+        assert "groq/openai/gpt-oss-120b" in mods["models"]
+
+        # Status endpoint
+        st = requests.get(f"{base}/api/freellmapi/status", timeout=5).json()
+        assert st["ok"] is True and st["keys_count"] >= 1
+
+        # OpenAI-compat endpoint returns X-FreeLLMAPI-Route header
+        comp = requests.post(f"{base}/api/freellmapi/v1/chat/completions", json={"model": "auto:coder", "messages": [{"role": "user", "content": "hi"}]}, timeout=5)
+        assert comp.status_code == 200
+        assert comp.json()["choices"][0]["message"]["content"] == "Server OK"
+        hdr = json.loads(comp.headers.get("X-FreeLLMAPI-Route") or "{}")
+        assert hdr["provider"] == "groq"
+
+        # Switch freellmapi -> lmstudio should restore previous lmstudio model
+        r2 = requests.post(f"{base}/api/config", json={"config": {"provider": "lmstudio"}}, timeout=5).json()
+        assert r2["config"]["provider"] == "lmstudio"
+        assert r2["config"]["model"] == "qwen3.5-4b"
     finally:
         srv.shutdown()
         srv.server_close()

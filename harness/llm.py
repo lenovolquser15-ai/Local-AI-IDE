@@ -223,11 +223,30 @@ class LLM:
         self.key = prov.get("api_key") or "none"
         self.model = cfg.get("model")
         self.label = prov.get("label", cfg["provider"])
+        self.last_route = {}
+
+    def _freellmapi_mod(self):
+        if (self.cfg or {}).get("provider") != "freellmapi":
+            return None
+        if "/api/freellmapi" not in (self.base or ""):
+            return None
+        try:
+            from . import plugins as plugins_mod
+            mod = plugins_mod.get_module("freellmapi")
+            if mod is None:
+                plugins_mod.scan()
+                mod = plugins_mod.get_module("freellmapi")
+            return mod
+        except Exception:
+            return None
 
     def headers(self):
         return {"Authorization": "Bearer %s" % self.key, "Content-Type": "application/json"}
 
     def models(self):
+        mod = self._freellmapi_mod()
+        if mod is not None:
+            return [m.get("id") for m in mod._available_proxy_models(self.cfg, include_live=True) if m.get("id")]
         try:
             resp = requests.get(self.base + "/models", headers=self.headers(), timeout=15)
             resp.raise_for_status()
@@ -237,6 +256,12 @@ class LLM:
             raise LLMError("%s недоступен (%s). Запусти локальный сервер." % (self.label, exc.__class__.__name__))
 
     def alive(self):
+        mod = self._freellmapi_mod()
+        if mod is not None:
+            try:
+                return bool(mod._detect_upstream_gateway(self.cfg).get("alive") or mod._collect_entries(self.cfg))
+            except Exception:
+                return False
         try:
             requests.get(self.base + "/models", timeout=4)
             return True
@@ -270,6 +295,9 @@ class LLM:
 
     def _ensure_model(self):
         if not self.model:
+            if (self.cfg or {}).get("provider") == "freellmapi":
+                self.model = "auto"
+                return self.model
             available = [m for m in self.models() if "embedding" not in m.lower()]
             if not available:
                 raise LLMError("на %s нет ни одной модели — скачай что-нибудь в LM Studio" % self.base)
@@ -302,7 +330,61 @@ class LLM:
             return " | доступные модели: %s" % ", ".join(available[:8])
         return ""
 
+    def _capture_route_header(self, resp):
+        route_hdr = resp.headers.get("X-FreeLLMAPI-Route")
+        if not route_hdr:
+            return
+        try:
+            parsed = json.loads(route_hdr)
+            if isinstance(parsed, dict):
+                self.last_route = parsed
+        except Exception:
+            pass
+
+    def _finish_json_payload(self, payload, emit_stream=False):
+        meter = self.meter
+        meter.usage((payload.get("usage") or {}))
+        choices = payload.get("choices") or []
+        if not choices:
+            raise LLMError("Пустой ответ LLM (нет choices)")
+        msg_in = dict(choices[0].get("message") or {})
+        msg_in["finish_reason"] = choices[0].get("finish_reason") or ""
+        extra = _reason_of(msg_in)
+        if extra:
+            msg_in["reasoning"] = extra
+            if emit_stream and self.reason_cb:
+                self.reason_cb(extra)
+        piece = msg_in.get("content") or ""
+        if piece:
+            splitter = ThinkSplitter(self.reason_cb if emit_stream else None)
+            visible = splitter.feed(piece) + splitter.flush()
+            if splitter.reason:
+                msg_in["reasoning"] = ((msg_in.get("reasoning") or "") + splitter.reason).strip()
+            msg_in["content"] = visible
+            meter.piece(piece)
+            if visible and emit_stream and self.stream_cb:
+                self.stream_cb(visible)
+        meter.finish()
+        msg_in.setdefault("tool_calls", [])
+        return msg_in
+
     def _post(self, body, stream):
+        mod = self._freellmapi_mod()
+        if mod is not None:
+            req_model = str(body.get("model") or self.model or "auto").strip() or "auto"
+            res = mod._route_chat_completion(self.cfg, body, strategy=req_model)
+            if not res.get("ok"):
+                raise LLMError(res.get("error") or "FreeLLMAPI routing failed")
+            self.last_route = {
+                "routed_via": res.get("routed_via") or "builtin_pool",
+                "provider": res.get("provider") or "",
+                "provider_name": res.get("provider_name") or "",
+                "model": res.get("model") or res.get("model_used") or req_model,
+                "raw_model": res.get("raw_model") or res.get("model_used") or "",
+                "strategy": res.get("strategy") or ("explicit" if not mod._is_auto_strategy(req_model) else req_model),
+                "failovers": int(res.get("failovers") or 0),
+            }
+            return self._finish_json_payload(res["data"], emit_stream=stream)
         url = self.base + "/chat/completions"
         try:
             from . import cluster as cluster_mod
@@ -320,13 +402,8 @@ class LLM:
             if resp.status_code >= 400:
                 raise LLMError("HTTP %s: %s%s" % (resp.status_code, resp.text[:600], self._model_hint(resp.text)))
             resp.encoding = "utf-8"
-            payload = resp.json()
-            meter.usage((payload.get("usage") or {}))
-            message = payload["choices"][0]["message"]
-            message["finish_reason"] = payload["choices"][0].get("finish_reason") or ""
-            meter.piece(message.get("content") or "")
-            meter.finish()
-            return message
+            self._capture_route_header(resp)
+            return self._finish_json_payload(resp.json(), emit_stream=False)
         result = {"role": "assistant", "content": "", "tool_calls": [], "reasoning": "", "finish_reason": ""}
         buffers = {}
         resp = requests.post(url, headers=self.headers(), json=body, stream=True, timeout=(15, 900))
@@ -339,23 +416,10 @@ class LLM:
                 self._active_response = None
             raise LLMError("HTTP %s: %s%s" % (resp.status_code, text, self._model_hint(text)))
         resp.encoding = "utf-8"
+        self._capture_route_header(resp)
         ctype = (resp.headers.get("content-type") or "").lower()
         if "event-stream" not in ctype:
-            payload = resp.json()
-            message = payload["choices"][0]["message"]
-            meter.usage((payload.get("usage") or {}))
-            piece = message.get("content") or ""
-            result["finish_reason"] = payload["choices"][0].get("finish_reason") or ""
-            meter.piece(piece)
-            meter.finish()
-            extra = _reason_of(message)
-            if extra:
-                result["reasoning"] = extra
-                message["reasoning"] = extra
-            if piece and self.stream_cb:
-                self.stream_cb(piece)
-            message.setdefault("tool_calls", [])
-            return message
+            return self._finish_json_payload(resp.json(), emit_stream=True)
         splitter = ThinkSplitter(self.reason_cb)
         try:
             from . import thermal as thermal_mod
@@ -496,6 +560,21 @@ class LLM:
         # наш универсальный текстовый/XML протокол (при этом они могут писать и <tool_call>, и XML, и JSON!).
         if self.model and self.is_compact_model(self.model):
             return "json"
+        if (self.cfg or {}).get("provider") == "freellmapi":
+            low = str(self.model or "auto").lower()
+            if "abliterated" in low:
+                return "json"
+            if low.startswith("auto"):
+                return "native"
+            try:
+                with open(PROTOCOL_CACHE, "r", encoding="utf-8") as fh:
+                    cache = json.load(fh)
+                known = cache.get("%s|%s" % (self.base, self.model or "auto"))
+                if known:
+                    return known
+            except Exception:
+                pass
+            return "native"
         # Fast-path: if LM Studio metadata explicitly marks model as NOT trained for tool use,
         # skip the slow network probe and use our universal text/JSON protocol immediately.
         if (self.cfg or {}).get("provider") == "lmstudio" and self.model:

@@ -3,9 +3,11 @@
 Based on https://github.com/tashfeenahmed/freellmapi:
 - Connects to a running local FreeLLMAPI gateway (http://127.0.0.1:3001/v1 or :31415/v1),
   or installs/starts the upstream repository (Node.js / Docker).
-- Includes a zero-dependency built-in multi-provider free-tier router & local OpenAI-compatible
-  proxy (/v1/models, /v1/chat/completions) with automatic 429/5xx failover, cooldown tracking,
-  token usage accounting, and one-click integration into LocalHarness providers.
+- Works natively inside LocalHarness as a full agent provider (`freellmapi`):
+  supports BOTH automatic model/provider rotation (`auto`, `auto:coder`, `auto:smart`,
+  `auto:fast`, `auto:balanced`) AND any user-selected or custom model ID, executing all
+  LocalHarness PC tools (file editing, shell, browser, goal mode, etc.) with automatic
+  429/5xx failover and cooldown tracking.
 """
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,29 +23,29 @@ from harness import netio
 
 NAME = "freellmapi"
 AUTHOR = "LocalHarness Core Team"
-VERSION = "1.0"
+VERSION = "1.1"
 DESC = (
     "Авторский плагин бесплатных токенов на базе tashfeenahmed/freellmapi: "
     "агрегатор free-tier провайдеров (Groq, Cerebras, Gemini, OpenRouter :free, "
-    "Mistral, GitHub Models, NVIDIA NIM, SambaNova, HuggingFace), авто-failover при 429 "
-    "и встроенный локальный OpenAI-совместимый шлюз."
+    "Mistral, GitHub Models, NVIDIA NIM, SambaNova, HuggingFace), авто-ротация моделей "
+    "и выбор любой модели для полноценной работы агента с файлами на ПК."
 )
 
 SETTINGS = [
-    {"key": "gateway_url", "label": "URL шлюза FreeLLMAPI (локальный или upstream)", "type": "string", "default": "http://127.0.0.1:3001/v1"},
-    {"key": "gateway_api_key", "label": "Единый ключ FreeLLMAPI (если используется upstream-шлюз)", "type": "password", "default": ""},
-    {"key": "proxy_port", "label": "Порт встроенного локального роутера", "type": "number", "default": 3001},
-    {"key": "default_strategy", "label": "Стратегия роутинга (auto | auto:fast | auto:smart | auto:balanced)", "type": "string", "default": "auto"},
-    {"key": "auto_start_proxy", "label": "Автозапуск встроенного прокси при выборе провайдера freellmapi", "type": "bool", "default": True},
-    {"key": "groq_api_key", "label": "Groq API Key (бесплатный быстрый тир)", "type": "password", "default": ""},
-    {"key": "cerebras_api_key", "label": "Cerebras API Key (~1M бесплатных токенов/день)", "type": "password", "default": ""},
-    {"key": "gemini_api_key", "label": "Google AI Studio / Gemini API Key", "type": "password", "default": ""},
-    {"key": "openrouter_api_key", "label": "OpenRouter API Key (для :free моделей)", "type": "password", "default": ""},
-    {"key": "mistral_api_key", "label": "Mistral API Key (Experiment free tier)", "type": "password", "default": ""},
+    {"key": "gateway_url", "label": "URL внешнего шлюза FreeLLMAPI (если запущен Node/Docker)", "type": "string", "default": "http://127.0.0.1:3001/v1"},
+    {"key": "gateway_api_key", "label": "Единый ключ FreeLLMAPI (если используется внешний шлюз)", "type": "password", "default": ""},
+    {"key": "proxy_port", "label": "Порт отдельного локального прокси-шлюза", "type": "number", "default": 3001},
+    {"key": "default_strategy", "label": "Стратегия по умолчанию (auto | auto:coder | auto:smart | auto:fast | auto:balanced)", "type": "string", "default": "auto"},
+    {"key": "auto_start_proxy", "label": "Автозапуск встроенного прокси при старте", "type": "bool", "default": True},
+    {"key": "groq_api_key", "label": "Groq API Key (console.groq.com/keys)", "type": "password", "default": ""},
+    {"key": "cerebras_api_key", "label": "Cerebras API Key (cloud.cerebras.ai)", "type": "password", "default": ""},
+    {"key": "gemini_api_key", "label": "Google AI Studio / Gemini Key (aistudio.google.com/apikey)", "type": "password", "default": ""},
+    {"key": "openrouter_api_key", "label": "OpenRouter API Key (:free модели, openrouter.ai/keys)", "type": "password", "default": ""},
+    {"key": "mistral_api_key", "label": "Mistral API Key (console.mistral.ai/api-keys)", "type": "password", "default": ""},
     {"key": "nvidia_api_key", "label": "NVIDIA NIM API Key (build.nvidia.com)", "type": "password", "default": ""},
     {"key": "github_token", "label": "GitHub PAT (для GitHub Models)", "type": "password", "default": ""},
-    {"key": "sambanova_api_key", "label": "SambaNova Cloud API Key", "type": "password", "default": ""},
-    {"key": "hf_token", "label": "Hugging Face Token (router.huggingface.co)", "type": "password", "default": ""},
+    {"key": "sambanova_api_key", "label": "SambaNova Cloud API Key (cloud.sambanova.ai)", "type": "password", "default": ""},
+    {"key": "hf_token", "label": "Hugging Face Token (huggingface.co/settings/tokens)", "type": "password", "default": ""},
 ]
 
 UPSTREAM_REPO = "https://github.com/tashfeenahmed/freellmapi.git"
@@ -62,6 +64,7 @@ PROVIDERS_CATALOG = [
         "models": {
             "fast": "llama-3.1-8b-instant",
             "balanced": "llama-3.3-70b-versatile",
+            "coder": "llama-3.3-70b-versatile",
             "smart": "qwen/qwen3-32b",
         },
         "priority": 10,
@@ -78,6 +81,7 @@ PROVIDERS_CATALOG = [
         "models": {
             "fast": "llama3.1-8b",
             "balanced": "llama-3.3-70b",
+            "coder": "qwen-3-32b",
             "smart": "qwen-3-32b",
         },
         "priority": 15,
@@ -94,6 +98,7 @@ PROVIDERS_CATALOG = [
         "models": {
             "fast": "gemini-2.5-flash-lite",
             "balanced": "gemini-2.5-flash",
+            "coder": "gemini-2.5-flash",
             "smart": "gemini-2.5-pro",
         },
         "priority": 20,
@@ -110,6 +115,7 @@ PROVIDERS_CATALOG = [
         "models": {
             "fast": "meta-llama/llama-3.3-70b-instruct:free",
             "balanced": "qwen/qwen3-coder:free",
+            "coder": "qwen/qwen3-coder:free",
             "smart": "deepseek/deepseek-r1:free",
         },
         "priority": 25,
@@ -127,7 +133,8 @@ PROVIDERS_CATALOG = [
         "models": {
             "fast": "ministral-8b-latest",
             "balanced": "mistral-small-latest",
-            "smart": "codestral-latest",
+            "coder": "codestral-latest",
+            "smart": "mistral-large-latest",
         },
         "priority": 30,
     },
@@ -143,6 +150,7 @@ PROVIDERS_CATALOG = [
         "models": {
             "fast": "gpt-4o-mini",
             "balanced": "gpt-4o",
+            "coder": "gpt-4o",
             "smart": "DeepSeek-R1",
         },
         "priority": 35,
@@ -159,6 +167,7 @@ PROVIDERS_CATALOG = [
         "models": {
             "fast": "meta/llama-3.1-8b-instruct",
             "balanced": "qwen/qwen2.5-coder-32b-instruct",
+            "coder": "qwen/qwen2.5-coder-32b-instruct",
             "smart": "deepseek-ai/deepseek-r1",
         },
         "priority": 40,
@@ -175,6 +184,7 @@ PROVIDERS_CATALOG = [
         "models": {
             "fast": "Meta-Llama-3.1-8B-Instruct",
             "balanced": "Meta-Llama-3.3-70B-Instruct",
+            "coder": "Qwen2.5-Coder-32B-Instruct",
             "smart": "DeepSeek-R1-Distill-Llama-70B",
         },
         "priority": 45,
@@ -191,15 +201,21 @@ PROVIDERS_CATALOG = [
         "models": {
             "fast": "Qwen/Qwen2.5-7B-Instruct",
             "balanced": "Qwen/Qwen2.5-Coder-32B-Instruct",
+            "coder": "Qwen/Qwen2.5-Coder-32B-Instruct",
             "smart": "deepseek-ai/DeepSeek-R1",
         },
         "priority": 50,
     },
 ]
 
+STRATEGIES = ("auto", "auto:coder", "auto:smart", "auto:fast", "auto:balanced")
+
 _CATALOG_BY_ID = {p["id"]: p for p in PROVIDERS_CATALOG}
 _LOCK = threading.RLock()
-_COOLDOWNS = {}  # key_id -> unix timestamp until ready
+_COOLDOWNS = {}       # key_id -> unix timestamp until ready
+_MODEL_DISCOVER = {}  # key_id -> {"at": ts, "models": [...]}
+_ROTATE_COUNTER = 0
+_LAST_ROUTE = {}      # latest successful route metadata
 _PROXY_STATE = {"server": None, "thread": None, "port": 0, "started_at": 0.0}
 _UPSTREAM_PROC = {"proc": None, "cwd": "", "port": 3001}
 
@@ -267,7 +283,7 @@ def _save_pool(data):
     os.replace(tmp, path)
 
 
-def _record_usage(provider_id, prompt_tok, comp_tok, total_tok, failover=False):
+def _record_usage(provider_id, prompt_tok, comp_tok, total_tok, failover=False, model_used=""):
     with _LOCK:
         pool = _load_pool()
         u = pool["usage"]
@@ -281,6 +297,8 @@ def _record_usage(provider_id, prompt_tok, comp_tok, total_tok, failover=False):
         cur = bp.setdefault(provider_id, {"requests": 0, "tokens": 0, "errors": 0})
         cur["requests"] += 1
         cur["tokens"] += int(total_tok or 0)
+        if model_used:
+            cur["last_model"] = model_used
         _save_pool(pool)
 
 
@@ -368,7 +386,7 @@ def _probe_gateway(url, api_key="", timeout=2.5):
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     try:
-        res = netio.request("GET", cand_models, headers=headers, timeout=timeout, max_bytes=512_000)
+        res = netio.request("GET", cand_models, headers=headers, timeout=timeout, max_bytes=1_024_000)
         if 200 <= int(res.get("status") or 0) < 300:
             payload = json.loads(res.get("text") or "{}")
             models = [m.get("id") for m in (payload.get("data") or []) if isinstance(m, dict) and m.get("id")]
@@ -389,40 +407,81 @@ def _detect_upstream_gateway(cfg=None):
         if norm in seen:
             continue
         seen.add(norm)
-        # Skip probing our own in-process proxy port as "upstream"
         if _PROXY_STATE.get("server") and f":{_PROXY_STATE['port']}" in norm:
             continue
-        probe = _probe_gateway(norm, api_key=gw_key, timeout=1.5)
+        probe = _probe_gateway(norm, api_key=gw_key, timeout=1.2)
         if probe["alive"]:
             return {**probe, "api_key": gw_key}
     return {"alive": False, "url": gw_url, "models": [], "api_key": gw_key}
 
 
+def _infer_provider_for_model(model_str):
+    """Infer target provider from either 'provider/model' or bare model name heuristics."""
+    raw = str(model_str or "").strip()
+    if not raw or raw.lower().startswith("auto"):
+        return ""
+    if "/" in raw:
+        pref = raw.split("/", 1)[0].lower()
+        if pref in _CATALOG_BY_ID:
+            return pref
+    low = raw.lower()
+    if ":free" in low or low.startswith("openrouter/"):
+        return "openrouter"
+    if low.startswith("gemini-"):
+        return "gemini"
+    if low.startswith(("mistral-", "ministral-", "codestral", "pixtral")):
+        return "mistral"
+    if low.startswith(("gpt-", "o1", "o3", "o4")):
+        return "github"
+    if low.startswith(("nvidia/", "nvdev/")):
+        return "nvidia"
+    if "versatile" in low or "8b-instant" in low or low.startswith("llama-3.3-70b-versatile"):
+        return "groq"
+    return ""
+
+
+def _effective_strategy(requested_model, payload, default_strategy="auto"):
+    req = str(requested_model or "").strip().lower()
+    if req.startswith("auto:"):
+        return req.split(":", 1)[1]
+    if req in ("fast", "smart", "balanced", "coder"):
+        return req
+    if req == "auto" or not req:
+        # Task-aware auto selection: if LocalHarness sends tools or coding context, prefer coder/balanced
+        if payload.get("tools"):
+            return "coder"
+        msgs = payload.get("messages") or []
+        tail = " ".join(str(m.get("content") or "") for m in msgs[-3:] if isinstance(m, dict)).lower()
+        if any(w in tail for w in ("write_file", "edit_file", "python", "код", "файл", "скрипт", "ошибк", "bug", "test")):
+            return "coder"
+        def_s = str(default_strategy or "auto").strip().lower()
+        if def_s.startswith("auto:"):
+            return def_s.split(":", 1)[1]
+        return "balanced"
+    return "explicit"
+
+
 def _pick_model_for_entry(entry, requested_model="", strategy="auto"):
     req = str(requested_model or "").strip()
-    strat = str(strategy or "auto").strip().lower()
-    if strat.startswith("auto:"):
-        tier = strat.split(":", 1)[1]
-    elif strat in ("fast", "smart", "balanced"):
-        tier = strat
-    else:
-        tier = "balanced"
-
-    # Explicit provider/model syntax e.g. "groq/llama-3.3-70b-versatile" or "gemini/gemini-2.5-flash"
-    if req and not req.startswith("auto"):
+    if req and not req.lower().startswith("auto"):
         if "/" in req:
             prefix, rest = req.split("/", 1)
             if prefix.lower() == entry["provider"]:
                 return rest
-        if entry["provider"] == "openrouter" and ":" in req:
-            return req
-        if "/" not in req and entry["provider"] != "openrouter":
-            return req
+        return req
+
+    strat = str(strategy or "balanced").strip().lower()
+    if strat.startswith("auto:"):
+        tier = strat.split(":", 1)[1]
+    elif strat in ("fast", "smart", "balanced", "coder"):
+        tier = strat
+    else:
+        tier = "balanced"
 
     if entry.get("custom_model"):
         return entry["custom_model"]
     models = entry.get("models") or {}
-    return models.get(tier) or models.get("balanced") or models.get("fast") or "auto"
+    return models.get(tier) or models.get("coder") or models.get("balanced") or models.get("fast") or "auto"
 
 
 def _call_openai_compat(base_url, api_key, payload, extra_headers=None, timeout=45.0):
@@ -430,7 +489,7 @@ def _call_openai_compat(base_url, api_key, payload, extra_headers=None, timeout=
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "User-Agent": "LocalHarness-FreeLLMAPI/1.0",
+        "User-Agent": "LocalHarness-FreeLLMAPI/1.1",
     }
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -449,59 +508,85 @@ def _call_openai_compat(base_url, api_key, payload, extra_headers=None, timeout=
     return {"ok": True, "status": status, "data": parsed}
 
 
-def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", try_gateway=True):
-    """Execute an OpenAI-compatible chat completion with automatic 429/5xx failover."""
-    req_model = str(payload.get("model") or "").strip()
-    eff_strategy = req_model if req_model.startswith("auto") else (strategy or "auto")
-    ps = _plugin_settings(cfg)
+def _is_tools_error(status, err_text):
+    if status not in (400, 404, 422):
+        return False
+    low = str(err_text or "").lower()
+    return any(w in low for w in ("tool", "function", "tool_choice", "tool use", "not support"))
 
-    # 1. If user runs tashfeenahmed/freellmapi gateway and either asks for local_gateway or has no direct pool keys
+
+def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", try_gateway=True):
+    """Execute an OpenAI-compatible chat completion with smart rotation, any-model support & 429 failover."""
+    global _ROTATE_COUNTER
+    req_model = str(payload.get("model") or "").strip()
+    ps = _plugin_settings(cfg)
+    is_auto = not req_model or req_model.lower().startswith("auto") or req_model.lower() in ("fast", "smart", "balanced", "coder")
+    eff_tier = _effective_strategy(req_model, payload, default_strategy=ps.get("default_strategy") or strategy or "auto")
+
     entries = _collect_entries(cfg, provider_filter=provider_filter)
     gw = _detect_upstream_gateway(cfg) if try_gateway else {"alive": False}
-    if (eff_strategy == "local_gateway" or not entries) and gw.get("alive"):
+    if (strategy == "local_gateway" or not entries) and gw.get("alive"):
         gw_payload = dict(payload)
         gw_payload["model"] = req_model or (ps.get("default_strategy") or "auto")
         gw_payload["stream"] = False
+        gw_payload.pop("stream_options", None)
         res = _call_openai_compat(gw["url"], gw.get("api_key") or "freellmapi", gw_payload)
         if res.get("ok"):
             data = res["data"]
             usage = data.get("usage") or {}
+            m_used = data.get("model") or gw_payload["model"]
             _record_usage(
                 "freellmapi_gateway",
                 usage.get("prompt_tokens", 0),
                 usage.get("completion_tokens", 0),
                 usage.get("total_tokens", 0),
+                model_used=m_used,
             )
-            return {"ok": True, "routed_via": "upstream_gateway", "provider": "freellmapi_gateway", "data": data}
-        if eff_strategy == "local_gateway":
+            route_info = {
+                "routed_via": "upstream_gateway",
+                "provider": "freellmapi_gateway",
+                "provider_name": "FreeLLMAPI Gateway",
+                "model": m_used,
+                "strategy": eff_tier if is_auto else "explicit",
+                "failovers": 0,
+            }
+            with _LOCK:
+                _LAST_ROUTE.clear()
+                _LAST_ROUTE.update(route_info)
+            return {"ok": True, **route_info, "model_used": m_used, "data": data}
+        if strategy == "local_gateway":
             return {"ok": False, "error": f"Upstream FreeLLMAPI HTTP {res.get('status')}: {res.get('error')}"}
 
     if not entries:
         return {
             "ok": False,
+            "no_keys": True,
             "error": (
-                "В пуле FreeLLMAPI нет ни одного API-ключа и не запущен внешний шлюз на :3001. "
-                "Вызови `freellmapi_providers` чтобы выбрать бесплатного провайдера, затем `freellmapi_keys` "
-                "(action='add', provider='groq'|'cerebras'|'gemini'|'openrouter'|..., api_key='...') "
-                "или добавь ключ в Настройках плагина."
+                "В пуле FreeLLMAPI нет ни одного бесплатного API-ключа. "
+                "Открой меню моделей → «🔑 Ключи FreeLLMAPI» (или Плагины → freellmapi → Настройки) "
+                "и добавь хотя бы один бесплатный ключ (Groq / Cerebras / Gemini / OpenRouter / Mistral)."
             ),
         }
 
-    # Filter out keys on active 429 cooldown unless all are cooling down
     now = time.time()
     with _LOCK:
         ready = [e for e in entries if _COOLDOWNS.get(e["id"], 0) <= now]
-    candidates = ready or entries
+        if is_auto and len(ready) > 1:
+            # Soft round-robin rotation across top-tier healthy providers so free RPM limits spread naturally
+            shift = _ROTATE_COUNTER % len(ready)
+            _ROTATE_COUNTER += 1
+            candidates = ready[shift:] + ready[:shift]
+        else:
+            candidates = ready or entries
 
-    # If user explicitly passed a provider prefix like "groq/..." put that provider first
-    if "/" in req_model and not req_model.startswith("auto"):
-        pref = req_model.split("/", 1)[0].lower()
-        if pref in _CATALOG_BY_ID:
-            candidates = sorted(candidates, key=lambda e: (0 if e["provider"] == pref else 1, e["priority"]))
+    target_prov = _infer_provider_for_model(req_model) if not is_auto else ""
+    if target_prov:
+        candidates = sorted(candidates, key=lambda e: (0 if e["provider"] == target_prov else 1, e["priority"]))
 
     errors = []
+    tools_rejected = []
     for idx, entry in enumerate(candidates):
-        model_id = _pick_model_for_entry(entry, requested_model=req_model, strategy=eff_strategy)
+        model_id = _pick_model_for_entry(entry, requested_model=req_model, strategy=eff_tier)
         up_payload = dict(payload)
         up_payload["model"] = model_id
         up_payload["stream"] = False
@@ -516,53 +601,134 @@ def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", tr
         if res.get("ok"):
             data = res["data"]
             usage = data.get("usage") or {}
+            actual_model = data.get("model") or model_id
             _record_usage(
                 entry["provider"],
                 usage.get("prompt_tokens", 0),
                 usage.get("completion_tokens", 0),
                 usage.get("total_tokens", 0),
                 failover=(idx > 0),
+                model_used=actual_model,
             )
-            return {
-                "ok": True,
+            route_info = {
                 "routed_via": "builtin_pool",
                 "provider": entry["provider"],
                 "provider_name": entry["provider_name"],
-                "model_used": model_id,
+                "model": f"{entry['provider']}/{actual_model}" if "/" not in str(actual_model) else str(actual_model),
+                "raw_model": actual_model,
+                "strategy": eff_tier if is_auto else "explicit",
+                "failovers": idx,
+            }
+            with _LOCK:
+                _LAST_ROUTE.clear()
+                _LAST_ROUTE.update(route_info)
+            return {
+                "ok": True,
+                **route_info,
+                "model_used": actual_model,
                 "failover_attempts": idx,
                 "data": data,
             }
 
         status = int(res.get("status") or 0)
         err_msg = res.get("error") or "unknown error"
+        if payload.get("tools") and _is_tools_error(status, err_msg):
+            tools_rejected.append(f"{entry['provider']}({model_id})")
+            if not is_auto and entry["provider"] == target_prov:
+                # Signal cleanly to Agent so it switches from native tools to XML/JSON tool_use!
+                return {
+                    "ok": False,
+                    "tools_unsupported": True,
+                    "error": f"Модель {model_id} на {entry['provider']} не поддерживает native tools ({err_msg[:180]})",
+                }
+            errors.append(f"{entry['provider']}({model_id}) no native tools")
+            continue
+
         errors.append(f"{entry['provider']}({model_id}) HTTP {status}: {err_msg[:140]}")
         _record_error(entry["provider"])
-        cooldown = 60.0 if status == 429 else (180.0 if status in (401, 403) else 25.0)
+        cooldown = 60.0 if status == 429 else (180.0 if status in (401, 403) else 20.0)
         with _LOCK:
             _COOLDOWNS[entry["id"]] = time.time() + cooldown
 
+        # Explicit provider/model shouldn't silently run a completely unrelated provider unless model had no prefix
+        if not is_auto and "/" in req_model and req_model.split("/", 1)[0].lower() in _CATALOG_BY_ID:
+            if not any(e["provider"] == target_prov and e["id"] != entry["id"] for e in candidates[idx + 1:]):
+                break
+
+    if tools_rejected and len(tools_rejected) == len(errors):
+        return {
+            "ok": False,
+            "tools_unsupported": True,
+            "error": "Выбранные модели не поддерживают native tools: " + ", ".join(tools_rejected),
+        }
+
     return {
         "ok": False,
-        "error": "Все провайдеры в пуле FreeLLMAPI ответили ошибкой: " + " | ".join(errors[:5]),
+        "pool_exhausted": True,
+        "error": "Провайдеры FreeLLMAPI ответили ошибкой: " + " | ".join(errors[:5]),
         "attempts": len(candidates),
     }
 
 
-def _available_proxy_models(cfg=None):
+def _discover_entry_models(entry, force=False, timeout=4.0):
+    now = time.time()
+    cached = _MODEL_DISCOVER.get(entry["id"])
+    if not force and cached and (now - cached["at"]) < 300:
+        return list(cached["models"])
+    probe = _probe_gateway(entry["base_url"], api_key=entry["api_key"], timeout=timeout)
+    models = list(probe.get("models") or [])
+    if entry["provider"] == "openrouter":
+        # Prioritize :free models first on OpenRouter
+        free_first = [m for m in models if ":free" in m]
+        models = free_first[:25]
+    else:
+        models = models[:25]
+    if probe.get("alive"):
+        _MODEL_DISCOVER[entry["id"]] = {"at": now, "models": models}
+    return models
+
+
+def _available_proxy_models(cfg=None, include_live=False, force_refresh=False):
     models = [
         {"id": "auto", "object": "model", "owned_by": "freellmapi"},
-        {"id": "auto:fast", "object": "model", "owned_by": "freellmapi"},
+        {"id": "auto:coder", "object": "model", "owned_by": "freellmapi"},
         {"id": "auto:smart", "object": "model", "owned_by": "freellmapi"},
+        {"id": "auto:fast", "object": "model", "owned_by": "freellmapi"},
         {"id": "auto:balanced", "object": "model", "owned_by": "freellmapi"},
     ]
     seen = {m["id"] for m in models}
-    for entry in _collect_entries(cfg):
+    entries = _collect_entries(cfg)
+    for entry in entries:
+        if entry.get("custom_model"):
+            mid = f"{entry['provider']}/{entry['custom_model']}"
+            if mid not in seen:
+                seen.add(mid)
+                models.append({"id": mid, "object": "model", "owned_by": entry["provider"]})
         for m_name in (entry.get("models") or {}).values():
             mid = f"{entry['provider']}/{m_name}"
             if mid not in seen:
                 seen.add(mid)
                 models.append({"id": mid, "object": "model", "owned_by": entry["provider"]})
+        if include_live:
+            for live_m in _discover_entry_models(entry, force=force_refresh):
+                mid = f"{entry['provider']}/{live_m}" if not str(live_m).startswith(entry["provider"] + "/") else str(live_m)
+                if mid not in seen:
+                    seen.add(mid)
+                    models.append({"id": mid, "object": "model", "owned_by": entry["provider"]})
+    # Also include popular catalog presets even before keys are added so user sees what's supported
+    if not entries:
+        for p in PROVIDERS_CATALOG[:5]:
+            for m_name in (p.get("models") or {}).values():
+                mid = f"{p['id']}/{m_name}"
+                if mid not in seen:
+                    seen.add(mid)
+                    models.append({"id": mid, "object": "model", "owned_by": p["id"]})
     return models
+
+
+def get_last_route():
+    with _LOCK:
+        return dict(_LAST_ROUTE) if _LAST_ROUTE else {}
 
 
 class _FreeLLMProxyHandler(BaseHTTPRequestHandler):
@@ -571,12 +737,14 @@ class _FreeLLMProxyHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         return
 
-    def _send_json(self, code, obj):
+    def _send_json(self, code, obj, extra_headers=None):
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        for hk, hv in (extra_headers or {}).items():
+            self.send_header(hk, str(hv))
         self.end_headers()
         self.wfile.write(raw)
 
@@ -589,11 +757,12 @@ class _FreeLLMProxyHandler(BaseHTTPRequestHandler):
                 "service": "LocalHarness-FreeLLMAPI-Router",
                 "keys": len(_collect_entries(cfg)),
                 "usage": _load_pool().get("usage"),
+                "last_route": get_last_route(),
             })
             return
         if path in ("/v1/models", "/models"):
             cfg = config_mod.load()
-            self._send_json(200, {"object": "list", "data": _available_proxy_models(cfg)})
+            self._send_json(200, {"object": "list", "data": _available_proxy_models(cfg, include_live=True)})
             return
         self._send_json(404, {"error": {"message": f"Unknown endpoint: {path}"}})
 
@@ -616,9 +785,17 @@ class _FreeLLMProxyHandler(BaseHTTPRequestHandler):
         cfg = config_mod.load()
         routed = _route_chat_completion(cfg, payload, try_gateway=False)
         if not routed.get("ok"):
-            self._send_json(502, {"error": {"message": routed.get("error") or "Upstream failover failed"}})
+            code = 400 if routed.get("tools_unsupported") else 502
+            self._send_json(code, {"error": {"message": routed.get("error") or "Upstream failover failed"}})
             return
-        self._send_json(200, routed["data"])
+        route_hdr = json.dumps({
+            "provider": routed.get("provider"),
+            "provider_name": routed.get("provider_name"),
+            "model": routed.get("model"),
+            "strategy": routed.get("strategy"),
+            "failovers": routed.get("failovers", 0),
+        }, ensure_ascii=False)
+        self._send_json(200, routed["data"], extra_headers={"X-FreeLLMAPI-Route": route_hdr})
 
 
 def _start_builtin_proxy(port=3001):
@@ -694,6 +871,8 @@ def _tool_status(cfg, args):
         "cooling_down_count": cooling,
         "keys": keys_summary,
         "usage": pool.get("usage") or {},
+        "last_route": get_last_route(),
+        "strategies": list(STRATEGIES),
     }
 
 
@@ -766,6 +945,7 @@ def _tool_keys(cfg, args):
             })
             _save_pool(pool)
             _COOLDOWNS.pop(kid, None)
+            _MODEL_DISCOVER.pop(kid, None)
         return {
             "ok": True,
             "id": kid,
@@ -889,19 +1069,17 @@ def _tool_proxy(cfg, args):
             api_key = "freellmapi-local"
             mode = "builtin_proxy"
         else:
-            # Default: route through LocalHarness server's always-on /api/freellmapi/v1 endpoint
-            # (persists across restarts and works even when triggered from the UI sandbox).
             lh_port = int((cfg or {}).get("port") or config_mod.load().get("port") or 7788)
             base_url = f"http://127.0.0.1:{lh_port}/api/freellmapi/v1"
             api_key = "freellmapi-local"
             mode = "localharness_router"
 
-        switch_now = bool(args.get("switch_provider", False))
+        switch_now = bool(args.get("switch_provider", True))
         with config_mod.LOCK:
             cur = config_mod.load()
             provs = dict(cur.get("providers") or {})
             provs["freellmapi"] = {
-                "label": "FreeLLMAPI (Бесплатные токены)",
+                "label": "FreeLLMAPI (Бесплатно)",
                 "base_url": base_url,
                 "api_key": api_key,
                 "autostart": False,
@@ -917,7 +1095,7 @@ def _tool_proxy(cfg, args):
             "provider_id": "freellmapi",
             "base_url": base_url,
             "switched_active_provider": switch_now,
-            "note": "Провайдер «FreeLLMAPI (Бесплатные токены)» добавлен в список провайдеров LocalHarness!",
+            "note": "Провайдер «FreeLLMAPI (Бесплатно)» подключён к агенту LocalHarness — все инструменты ПК (правка файлов, shell, цель) работают!",
         }
 
     return {"ok": False, "error": f"Неизвестное action='{action}'. Используй status | start | stop | connect_localharness"}
@@ -946,7 +1124,7 @@ def _tool_setup(cfg, args):
 
     if action == "install":
         if not git_bin:
-            return {"ok": False, "error": "Git не найден в PATH. Либо пользуйся встроенным Python-роутером через freellmapi_keys + freellmapi_proxy (Node/Git не нужны)!"}
+            return {"ok": False, "error": "Git не найден в PATH. Либо пользуйся встроенным Python-роутером через freellmapi_keys + провайдер FreeLLMAPI (Node/Git не нужны)!"}
         os.makedirs(os.path.dirname(target_dir), exist_ok=True)
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         if not os.path.isdir(os.path.join(target_dir, ".git")):
@@ -983,7 +1161,7 @@ def _tool_setup(cfg, args):
             return {
                 "ok": False,
                 "error": "Для запуска оригинального Node-шлюза сначала вызови freellmapi_setup(action='install') (требуется Node.js 20+), "
-                         "либо используй встроенный Python-шлюз: freellmapi_proxy(action='start').",
+                         "либо используй встроенный шлюз: просто выбери провайдер FreeLLMAPI в чате!",
             }
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         cmd = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", npm_bin, "start"] if os.name == "nt" else [npm_bin, "start"]
@@ -1013,23 +1191,10 @@ def _tool_setup(cfg, args):
     return {"ok": False, "error": f"Неизвестное action='{action}'. Используй check | install | start | stop"}
 
 
-# Auto-start local proxy only if LocalHarness is actively configured to use provider 'freellmapi'
-try:
-    _boot_cfg = config_mod.load()
-    if _boot_cfg.get("provider") == "freellmapi":
-        _ps_boot = _plugin_settings(_boot_cfg)
-        if _ps_boot.get("auto_start_proxy", True):
-            _gw_boot = _detect_upstream_gateway(_boot_cfg)
-            if not _gw_boot.get("alive"):
-                _start_builtin_proxy(int(_ps_boot.get("proxy_port") or 3001))
-except Exception:
-    pass
-
-
 TOOLS = [
     {
         "name": "freellmapi_status",
-        "desc": "Статус FreeLLMAPI: внешний шлюз :3001, встроенный failover-прокси, количество бесплатных ключей, кулдауны 429 и счётчик токенов",
+        "desc": "Статус FreeLLMAPI: внешний шлюз :3001, встроенный роутер, количество бесплатных ключей, кулдауны 429, последний маршрут и счётчик токенов",
         "params": {},
         "required": [],
         "fn": _tool_status,
@@ -1059,13 +1224,13 @@ TOOLS = [
     },
     {
         "name": "freellmapi_chat",
-        "desc": "Запрос в LLM через FreeLLMAPI с авто-выбором модели и мгновенным failover при лимите 429 между всеми бесплатными ключами",
+        "desc": "Запрос в LLM через FreeLLMAPI с авто-ротацией (auto / auto:coder / auto:smart / auto:fast) или выбранной моделью и failover при 429",
         "params": {
             "prompt": ("string", "текст запроса"),
             "system": ("string?", "системный промпт"),
-            "strategy": ("string?", "auto | auto:fast | auto:smart | auto:balanced | local_gateway"),
+            "strategy": ("string?", "auto | auto:coder | auto:smart | auto:fast | auto:balanced | local_gateway"),
             "provider": ("string?", "принудительно выбрать конкретного провайдера (напр. groq)"),
-            "model": ("string?", "модель (напр. auto:fast или groq/llama-3.3-70b-versatile)"),
+            "model": ("string?", "модель (напр. auto:coder или groq/llama-3.3-70b-versatile)"),
             "temperature": ("number?", "температура (по умолчанию 0.4)"),
             "max_tokens": ("number?", "максимум токенов ответа (по умолчанию 1024)"),
         },
@@ -1074,7 +1239,7 @@ TOOLS = [
     },
     {
         "name": "freellmapi_proxy",
-        "desc": "Локальный OpenAI-совместимый шлюз FreeLLMAPI (start/stop/status) и подключение его в качестве провайдера чата LocalHarness (connect_localharness)",
+        "desc": "Локальный OpenAI-совместимый шлюз FreeLLMAPI (start/stop/status) и подключение в LocalHarness (connect_localharness)",
         "params": {
             "action": ("string", "status | start | stop | connect_localharness"),
             "port": ("number?", "порт локального шлюза (по умолчанию 3001)"),

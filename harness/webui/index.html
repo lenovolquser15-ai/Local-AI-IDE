@@ -1098,6 +1098,42 @@
             <button id="mmOpenLoaderBtn" class="ghost small-btn mm-loader-btn" type="button" title="Открыть окно загрузки модели как в LM Studio (ползунок контекста, GPU Offload, Vulkan, KV-кэш)">⚙️ Загрузить…</button>
           </div>
         </div>
+        <div class="mm-free-bar" id="mmFreeBar" hidden>
+          <div class="mm-lms-row mm-free-top">
+            <button id="mmFreeKeysChip" class="mm-free-badge" type="button" title="Управление бесплатными API-ключами">🔑 Ключей: 0</button>
+            <span class="mm-free-tokens" id="mmFreeTokensChip" title="Использовано токенов через FreeLLMAPI"></span>
+            <span class="grow"></span>
+            <button id="mmFreeRefreshBtn" class="ghost small-btn mm-loader-btn" type="button" title="Запросить актуальный список моделей у настроенных провайдеров">🔄 Модели</button>
+            <button id="mmFreeKeysToggleBtn" class="ghost small-btn mm-loader-btn" type="button" title="Добавить или проверить бесплатные API-ключи">🔑 Ключи</button>
+          </div>
+          <div class="mm-free-strats" id="mmFreeStrats" title="Режимы автопереключения моделей (при 429/сбоях переключает ключ и провайдера автоматически)"></div>
+          <div class="mm-free-custom">
+            <input id="mmFreeCustomModel" class="compact" type="text" placeholder="Любая модель (напр. groq/llama-3.3-70b-versatile)">
+            <button id="mmFreeCustomUseBtn" class="ghost small-btn mm-loader-btn" type="button">Выбрать</button>
+          </div>
+          <div class="mm-free-keybox" id="mmFreeKeyBox" hidden>
+            <div class="mm-free-keyrow">
+              <select id="mmFreeKeyProv" class="compact">
+                <option value="groq">Groq (LPU, сверхбыстрый)</option>
+                <option value="cerebras">Cerebras (2000+ tok/s)</option>
+                <option value="gemini">Google Gemini (1M контекст)</option>
+                <option value="openrouter">OpenRouter (:free модели)</option>
+                <option value="mistral">Mistral AI</option>
+                <option value="github">GitHub Models</option>
+                <option value="nvidia">NVIDIA NIM</option>
+                <option value="sambanova">SambaNova</option>
+                <option value="huggingface">HuggingFace Router</option>
+              </select>
+              <a id="mmFreeKeySignup" class="mm-free-link" href="https://console.groq.com/keys" target="_blank" rel="noopener">Получить ключ ↗</a>
+            </div>
+            <div class="mm-free-keyrow">
+              <input id="mmFreeKeyInput" class="compact" type="password" placeholder="Вставьте API-ключ (gsk_..., AIza..., sk-or-...)" autocomplete="off">
+              <button id="mmFreeKeySaveBtn" class="primary small-btn mm-loader-btn" type="button">Сохранить</button>
+              <button id="mmFreeKeyTestBtn" class="ghost small-btn mm-loader-btn" type="button" title="Проверить доступность настроенных ключей">Тест</button>
+            </div>
+            <div id="mmFreeKeyList" class="mm-free-keylist"></div>
+          </div>
+        </div>
         <div class="mm-label">Модель</div>
         <div class="mm-models" id="mmModels"></div>
         <div class="mm-grid">

@@ -367,16 +367,40 @@ def start_lms_job(kind, args, timeout=3600, after_ok=None):
     return {"ok": True, "job": _lms_snapshot()}
 
 
+def _freellmapi_module():
+    mod = plugins.get_module("freellmapi")
+    if mod is None:
+        try:
+            plugins.scan()
+            mod = plugins.get_module("freellmapi")
+        except Exception:
+            mod = None
+    return mod
+
+
 def provider_status(cfg):
     """Модели для выпадающего списка: API + скачанные на диск (JIT загрузит их по запросу)."""
     client = llm_mod.LLM(cfg)
     base = client.base
+    prov = cfg.get("provider")
     api_models, alive, err = [], False, ""
-    try:
-        api_models = client.models()
-        alive = True
-    except Exception as exc:
-        err = str(exc)[:300]
+    fmod = _freellmapi_module() if prov == "freellmapi" else None
+    if prov == "freellmapi" and fmod is not None:
+        try:
+            api_models = client.models()
+            entries = fmod._collect_entries(cfg)
+            gw = fmod._detect_upstream_gateway(cfg)
+            alive = bool(entries or gw.get("alive"))
+            if not alive:
+                err = "Нет бесплатных API-ключей — добавьте ключ Groq, Cerebras, Gemini или OpenRouter"
+        except Exception as exc:
+            err = str(exc)[:300]
+    else:
+        try:
+            api_models = client.models()
+            alive = True
+        except Exception as exc:
+            err = str(exc)[:300]
     chat = [m for m in api_models if m and "embedding" not in m.lower()]
     disk = []
     loaded_list = []
@@ -450,10 +474,16 @@ def provider_status(cfg):
                 break
         if flagged or any(h in low for h in vision_mod.VISION_HINTS):
             vision_models.append(m)
-    ok = alive or bool(chat)
-    return {"ok": ok, "label": client.label, "base": base, "alive": alive,
-            "models": chat, "current": current, "vision_models": vision_models,
-            "model_meta": model_meta, "error": "" if ok else err}
+    ok = alive if prov == "freellmapi" else (alive or bool(chat))
+    out = {"ok": ok, "label": client.label, "base": base, "alive": alive,
+           "models": chat, "current": current, "vision_models": vision_models,
+           "model_meta": model_meta, "error": "" if ok else err}
+    if prov == "freellmapi" and fmod is not None:
+        try:
+            out["freellmapi"] = fmod._tool_status(cfg, {})
+        except Exception:
+            pass
+    return out
 
 
 def ensure_provider(cfg, wait=45.0):
@@ -565,10 +595,12 @@ def request_restart():
     return True
 
 
-def _json_response(handler, data, status=200):
+def _json_response(handler, data, status=200, headers=None):
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Cache-Control", "no-store")
+    for hk, hv in (headers or {}).items():
+        handler.send_header(hk, str(hv))
     handler.end_headers()
     handler.wfile.write(json.dumps(data, ensure_ascii=False).encode("utf-8"))
 
@@ -938,11 +970,41 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/freellmapi/v1/models":
-            mod = plugins.get_module("freellmapi")
+            mod = _freellmapi_module()
             if not mod:
                 _json_response(self, {"error": {"message": "freellmapi plugin is not enabled"}}, 404)
                 return
-            _json_response(self, {"object": "list", "data": mod._available_proxy_models(load())})
+            force = query.get("refresh", ["0"])[0].lower() in ("1", "true", "yes")
+            _json_response(self, {"object": "list", "data": mod._available_proxy_models(load(), include_live=True, force_refresh=force)})
+            return
+
+        if path == "/api/freellmapi/status":
+            mod = _freellmapi_module()
+            if not mod:
+                _json_response(self, {"ok": False, "error": "freellmapi plugin is not enabled"}, 404)
+                return
+            st = mod._tool_status(load(), {})
+            st["providers"] = mod.PROVIDERS_CATALOG
+            st["strategies"] = list(mod.STRATEGIES)
+            _json_response(self, st)
+            return
+
+        if path == "/api/freellmapi/models":
+            mod = _freellmapi_module()
+            if not mod:
+                _json_response(self, {"ok": False, "error": "freellmapi plugin is not enabled"}, 404)
+                return
+            force = query.get("refresh", ["0"])[0].lower() in ("1", "true", "yes")
+            items = mod._available_proxy_models(load(), include_live=True, force_refresh=force)
+            if force:
+                with _PROBE["lock"]:
+                    _PROBE["at"] = 0.0
+            _json_response(self, {
+                "ok": True,
+                "models": [m.get("id") for m in items if m.get("id")],
+                "items": items,
+                "last_route": mod.get_last_route(),
+            })
             return
 
         if path == "/api/plugins/download":
@@ -1241,15 +1303,39 @@ class Handler(BaseHTTPRequestHandler):
             _json_response(self, plugins.status())
             return
         if path == "/api/freellmapi/v1/chat/completions":
-            mod = plugins.get_module("freellmapi")
+            mod = _freellmapi_module()
             if not mod:
                 _json_response(self, {"error": {"message": "freellmapi plugin is not enabled"}}, 404)
                 return
             routed = mod._route_chat_completion(load(), body, try_gateway=True)
             if not routed.get("ok"):
-                _json_response(self, {"error": {"message": routed.get("error") or "FreeLLMAPI failover failed"}}, 502)
+                _json_response(
+                    self,
+                    {"error": {"message": routed.get("error") or "FreeLLMAPI failover failed"}},
+                    400 if routed.get("no_keys") else 502,
+                )
                 return
-            _json_response(self, routed["data"])
+            route_meta = {
+                k: routed.get(k)
+                for k in ("routed_via", "provider", "provider_name", "model", "raw_model", "strategy", "failovers")
+                if routed.get(k) is not None
+            }
+            _json_response(
+                self,
+                routed["data"],
+                headers={"X-FreeLLMAPI-Route": json.dumps(route_meta, ensure_ascii=False)},
+            )
+            return
+        if path == "/api/freellmapi/keys":
+            mod = _freellmapi_module()
+            if not mod:
+                _json_response(self, {"ok": False, "error": "freellmapi plugin is not enabled"}, 404)
+                return
+            res = mod._tool_keys(load(), body)
+            if res.get("ok") and str(body.get("action") or "").lower() in ("add", "remove"):
+                with _PROBE["lock"]:
+                    _PROBE["at"] = 0.0
+            _json_response(self, res, 200 if res.get("ok") else 400)
             return
         if path == "/api/provider/start":
             try:
@@ -1746,6 +1832,24 @@ class Handler(BaseHTTPRequestHandler):
             old = load()
             old_ctx = normalize_context(old.get("lms_context_length") or old.get("context_tokens"), 8192)
             cfg = _merge(old, incoming)
+            old_prov = old.get("provider")
+            new_prov = cfg.get("provider")
+            pmodels = dict(cfg.get("provider_models") or {})
+            if "provider" in incoming and new_prov and new_prov != old_prov:
+                if old_prov and old.get("model"):
+                    pmodels[old_prov] = old.get("model")
+                if "model" not in incoming:
+                    saved_m = pmodels.get(new_prov)
+                    if saved_m:
+                        cfg["model"] = saved_m
+                    elif new_prov == "freellmapi":
+                        cfg["model"] = "auto"
+                    else:
+                        cfg["model"] = None
+            if cfg.get("model") and new_prov:
+                pmodels[new_prov] = cfg.get("model")
+            if pmodels:
+                cfg["provider_models"] = pmodels
             ctx_keys = [k for k in ("context_tokens", "lms_context_length") if k in incoming]
             for key in ctx_keys:
                 raw = cfg.get(key)
