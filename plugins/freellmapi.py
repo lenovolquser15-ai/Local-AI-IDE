@@ -64,7 +64,9 @@ PROVIDERS_CATALOG = [
         "env_vars": ["GROQ_API_KEY"],
         "setting_key": "groq_api_key",
         "tier": "fast",
-        "quota_note": "Бесплатный LPU-тир: ~30-60 RPM, ~6K-14K RPD в зависимости от модели",
+        "monthly_tokens": 6_000_000,
+        "quota_type": "tokens",
+        "quota_note": "Бесплатный LPU-тир: ~6M токенов/мес (~30-60 RPM, ~6K-14K RPD)",
         "models": {
             "fast": "llama-3.1-8b-instant",
             "balanced": "llama-3.3-70b-versatile",
@@ -81,7 +83,9 @@ PROVIDERS_CATALOG = [
         "env_vars": ["CEREBRAS_API_KEY"],
         "setting_key": "cerebras_api_key",
         "tier": "fast",
-        "quota_note": "Бесплатный тир: ~1M токенов/день и сверхбыстрый инференс",
+        "monthly_tokens": 30_000_000,
+        "quota_type": "tokens",
+        "quota_note": "Бесплатный тир: ~1M токенов/день (~30M/мес) и сверхбыстрый инференс",
         "models": {
             "fast": "llama3.1-8b",
             "balanced": "llama-3.3-70b",
@@ -98,7 +102,9 @@ PROVIDERS_CATALOG = [
         "env_vars": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         "setting_key": "gemini_api_key",
         "tier": "smart",
-        "quota_note": "Бесплатный API-тир Google AI Studio (Flash / Pro с лимитами RPM/RPD)",
+        "monthly_tokens": 3_000_000,
+        "quota_type": "tokens",
+        "quota_note": "Бесплатный API-тир Google AI Studio (~3M+ токенов и лимиты RPM/RPD)",
         "models": {
             "fast": "gemini-2.5-flash-lite",
             "balanced": "gemini-2.5-flash",
@@ -133,7 +139,9 @@ PROVIDERS_CATALOG = [
         "env_vars": ["MISTRAL_API_KEY"],
         "setting_key": "mistral_api_key",
         "tier": "balanced",
-        "quota_note": "Бесплатный тариф Experiment (большой месячный лимит токенов на 1 RPS)",
+        "monthly_tokens": 100_000_000,
+        "quota_type": "tokens",
+        "quota_note": "Бесплатный тариф Experiment (~50-100M токенов/мес на 1 RPS)",
         "models": {
             "fast": "ministral-8b-latest",
             "balanced": "mistral-small-latest",
@@ -222,6 +230,7 @@ _ROTATE_COUNTER = 0
 _LAST_ROUTE = {}      # latest successful route metadata
 _PROXY_STATE = {"server": None, "thread": None, "port": 0, "started_at": 0.0}
 _UPSTREAM_PROC = {"proc": None, "cwd": "", "port": 3001}
+_UPSTREAM_QUOTA_CACHE = {}  # root_url -> {"at": ts, "data": {...}}
 
 
 def _plugin_settings(cfg=None):
@@ -430,6 +439,7 @@ def _record_error(provider_id, model_used=""):
 
 
 def _reset_usage():
+    _UPSTREAM_QUOTA_CACHE.clear()
     with _LOCK:
         pool = _load_pool()
         pool["usage"] = {
@@ -472,7 +482,7 @@ def _collect_entries(cfg=None, provider_filter=""):
     entries = []
     pf = str(provider_filter or "").strip().lower()
 
-    def _add(prov_id, api_key, label="", base_url="", model="", priority=None, source="pool", models=None, extra_models=None):
+    def _add(prov_id, api_key, label="", base_url="", model="", priority=None, source="pool", models=None, extra_models=None, monthly_tokens=None, token_limit=None):
         pid = str(prov_id or "").strip().lower()
         key = str(api_key or "").strip()
         if not pid or not key:
@@ -488,6 +498,7 @@ def _collect_entries(cfg=None, provider_filter=""):
         if isinstance(models, dict):
             merged_models.update({str(k): str(v) for k, v in models.items() if k and v})
         ext_list = [str(m).strip() for m in (extra_models or []) if str(m).strip()]
+        m_tok = monthly_tokens if monthly_tokens is not None else token_limit
         entries.append({
             "id": _key_id(pid, key),
             "provider": pid,
@@ -501,6 +512,7 @@ def _collect_entries(cfg=None, provider_filter=""):
             "custom_model": str(model or "").strip(),
             "extra_headers": dict(meta.get("extra_headers") or {}),
             "priority": int(priority if priority is not None else meta.get("priority", 60)),
+            "monthly_tokens": int(m_tok) if (m_tok is not None and str(m_tok).strip() != "") else meta.get("monthly_tokens"),
             "source": source,
         })
 
@@ -517,6 +529,8 @@ def _collect_entries(cfg=None, provider_filter=""):
             source="pool",
             models=row.get("models"),
             extra_models=row.get("extra_models"),
+            monthly_tokens=row.get("monthly_tokens"),
+            token_limit=row.get("token_limit"),
         )
 
     dotenv_vars = _read_dotenv_env_vars()
@@ -762,6 +776,153 @@ def _sync_upstream_unified_key(cfg=None, root_url=""):
         "api_key": api_key,
         "masked_key": _mask_key(api_key),
         "keys_count": fetched.get("keys_count"),
+    }
+
+
+def _fetch_upstream_token_overview(root_url, force=False, timeout=1.5):
+    """Query loopback tashfeenahmed/freellmapi /api/fallback/token-usage & /api/free-tier (cached 10s)."""
+    root = str(root_url or "").strip().rstrip("/")
+    if not root or not _is_loopback_url(root):
+        return {"ok": False}
+    now = time.time()
+    cached = _UPSTREAM_QUOTA_CACHE.get(root)
+    if not force and cached and (now - cached.get("at", 0)) < 10.0:
+        return dict(cached["data"])
+
+    result = {
+        "ok": False,
+        "gateway_budget_tokens": 0,
+        "gateway_used_tokens": 0,
+        "pool_count": 0,
+        "unpublished_pools": 0,
+        "credits_pools": 0,
+        "platforms": [],
+        "live_quotas": [],
+    }
+    try:
+        sess = netio.request(
+            "POST",
+            f"{root}/api/auth/desktop-session",
+            headers={"Accept": "application/json", "Content-Type": "application/json", "Origin": root},
+            data=b"{}",
+            timeout=timeout,
+            max_bytes=64_000,
+        )
+        if int(sess.get("status") or 0) != 200:
+            _UPSTREAM_QUOTA_CACHE[root] = {"at": now, "data": result}
+            return result
+        token = str((json.loads(sess.get("text") or "{}")).get("token") or "").strip()
+        if not token:
+            _UPSTREAM_QUOTA_CACHE[root] = {"at": now, "data": result}
+            return result
+        auth_h = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+
+        tu = netio.request("GET", f"{root}/api/fallback/token-usage", headers=auth_h, timeout=timeout, max_bytes=1_024_000)
+        if int(tu.get("status") or 0) == 200:
+            tu_data = json.loads(tu.get("text") or "{}")
+            result["gateway_budget_tokens"] = max(result["gateway_budget_tokens"], int(tu_data.get("totalBudget") or 0))
+            result["gateway_used_tokens"] = int(tu_data.get("totalUsed") or 0)
+            result["ok"] = True
+
+        ft = netio.request("GET", f"{root}/api/free-tier", headers=auth_h, timeout=timeout, max_bytes=1_024_000)
+        if int(ft.get("status") or 0) == 200:
+            ft_data = json.loads(ft.get("text") or "{}")
+            summ = ft_data.get("summary") or {}
+            doc_tok = int(summ.get("documentedMonthlyTokens") or 0)
+            result["gateway_budget_tokens"] = max(result["gateway_budget_tokens"], doc_tok)
+            result["pool_count"] = int(summ.get("poolCount") or 0)
+            result["unpublished_pools"] = int(summ.get("unpublishedPools") or 0)
+            result["credits_pools"] = int(summ.get("creditsBasedPools") or 0)
+            plats = set()
+            live_q = []
+            for p in (ft_data.get("pools") or []):
+                if not isinstance(p, dict):
+                    continue
+                if p.get("platform"):
+                    plats.add(str(p["platform"]).lower())
+                q = p.get("quota")
+                if isinstance(q, dict) and (q.get("limit") is not None or q.get("remaining") is not None):
+                    live_q.append({
+                        "platform": p.get("platform"),
+                        "pool": p.get("poolKey"),
+                        "metric": q.get("metric"),
+                        "limit": q.get("limit"),
+                        "remaining": q.get("remaining"),
+                        "reset_at": q.get("resetAt"),
+                    })
+            result["platforms"] = sorted(plats)
+            result["live_quotas"] = live_q
+            result["ok"] = True
+    except Exception:
+        pass
+    _UPSTREAM_QUOTA_CACHE[root] = {"at": now, "data": result}
+    return result
+
+
+def _compute_token_overview(cfg=None, gw_info=None, entries=None, usage_obj=None):
+    """Aggregate total available/budget tokens vs consumed tokens across pool + :3001 gateway."""
+    if entries is None:
+        entries = _collect_entries(cfg)
+    if usage_obj is None:
+        usage_obj = (_load_pool().get("usage") or {})
+    if gw_info is None:
+        gw_info = _detect_upstream_gateway(cfg)
+
+    used_tokens = int(usage_obj.get("total_tokens") or 0)
+    prompt_tokens = int(usage_obj.get("prompt_tokens") or 0)
+    completion_tokens = int(usage_obj.get("completion_tokens") or 0)
+
+    up_over = {"ok": False, "gateway_budget_tokens": 0, "gateway_used_tokens": 0, "pool_count": 0, "unpublished_pools": 0, "credits_pools": 0, "platforms": [], "live_quotas": []}
+    if gw_info.get("alive") and gw_info.get("dashboard_url"):
+        up_over = _fetch_upstream_token_overview(gw_info["dashboard_url"])
+
+    up_platforms = set(up_over.get("platforms") or [])
+    pool_budget = 0
+    pool_unlim = 0
+    local_provs = set()
+    for e in entries:
+        pid = str(e.get("provider") or "").lower()
+        local_provs.add(pid)
+        # Map gemini <-> google when avoiding double-count with :3001
+        norm_pid = "google" if pid == "gemini" else pid
+        if norm_pid in up_platforms and up_over.get("ok"):
+            continue
+        m_tok = e.get("monthly_tokens")
+        if isinstance(m_tok, int) and m_tok > 0:
+            pool_budget += m_tok
+        else:
+            pool_unlim += 1
+
+    gw_budget = int(up_over.get("gateway_budget_tokens") or 0)
+    gw_used = int(up_over.get("gateway_used_tokens") or 0)
+    total_budget = gw_budget + pool_budget
+    effective_used = max(used_tokens, gw_used)
+    remaining = max(0, total_budget - effective_used) if total_budget > 0 else None
+    unlim_count = pool_unlim + int(up_over.get("unpublished_pools") or 0) + int(up_over.get("credits_pools") or 0)
+    active_pools = int(up_over.get("pool_count") or 0) + len([p for p in local_provs if (("google" if p == "gemini" else p) not in up_platforms or not up_over.get("ok"))])
+
+    if total_budget > 0 and unlim_count > 0:
+        quota_mode = "hybrid"
+    elif total_budget > 0:
+        quota_mode = "numeric"
+    elif active_pools > 0 or unlim_count > 0:
+        quota_mode = "rate_only"
+    else:
+        quota_mode = "empty"
+
+    return {
+        "used_tokens": used_tokens,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "gateway_used_tokens": gw_used,
+        "gateway_budget_tokens": gw_budget,
+        "pool_budget_tokens": pool_budget,
+        "total_budget_tokens": total_budget,
+        "remaining_tokens": remaining,
+        "unlimited_or_rate_pools": unlim_count,
+        "active_pools_count": active_pools,
+        "quota_mode": quota_mode,
+        "live_quotas": up_over.get("live_quotas") or [],
     }
 
 
@@ -1371,6 +1532,7 @@ def _tool_status(cfg, args):
         "keys": keys_summary,
         "usage": usage_obj,
         "usage_by_model": _usage_by_model_rows(usage_obj),
+        "token_overview": _compute_token_overview(cfg, gw_info=gw, entries=entries, usage_obj=usage_obj),
         "last_route": get_last_route(),
         "strategies": list(STRATEGIES),
     }
@@ -1747,6 +1909,7 @@ def upstream_gateway_action(action, args=None, cfg=None):
         return _upstream_gateway_summary(cfg)
 
     if act == "sync_key":
+        _UPSTREAM_QUOTA_CACHE.clear()
         res = _sync_upstream_unified_key(cfg, root_url=str(args.get("url") or ""))
         if not res.get("ok"):
             return res

@@ -45,6 +45,7 @@ def isolated_freellmapi_env(tmp_path, monkeypatch):
         mod._COOLDOWNS.clear()
         mod._MODEL_DISCOVER.clear()
         mod._LAST_ROUTE.clear()
+        mod._UPSTREAM_QUOTA_CACHE.clear()
         mod._ROTATE_COUNTER = 0
         mod._stop_builtin_proxy()
     return {"root": tmp_path, "data_dir": data_dir, "cfg": cfg, "mod": mod}
@@ -613,6 +614,64 @@ def test_freellmapi_upstream_env_sync_and_routing(isolated_freellmapi_env, monke
         chat3 = mod._route_chat_completion(config_mod.load(), {"model": "auto", "messages": [{"role": "user", "content": "hi"}]})
         assert chat3["ok"] is True and chat3["routed_via"] == "builtin_pool"
         assert len(gw_calls) == before_cnt
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_freellmapi_token_overview_budget_vs_used(isolated_freellmapi_env, monkeypatch):
+    """token_overview clearly separates total available pool/gateway budget from consumed tokens."""
+    mod = isolated_freellmapi_env["mod"]
+    cfg = isolated_freellmapi_env["cfg"]
+
+    # Rate-only gateway (:3001 has only unpublished/RPM pools) -> quota_mode == 'rate_only', not zero budget disguised as 0 total
+    def fake_rate_only(method, url, headers=None, data=None, timeout=30.0, max_bytes=1024):
+        if url == "http://127.0.0.1:3001/livez":
+            return {"status": 200, "text": json.dumps({"status": "ok", "version": "0.4.1"}), "body": b""}
+        if url == "http://127.0.0.1:3001/readyz":
+            return {"status": 200, "text": json.dumps({"status": "ok", "ready_upstreams": 2}), "body": b""}
+        if url == "http://127.0.0.1:3001/api/auth/desktop-session":
+            return {"status": 200, "text": json.dumps({"token": "tok_ov"}), "body": b""}
+        if url == "http://127.0.0.1:3001/api/fallback/token-usage":
+            return {"status": 200, "text": json.dumps({"totalBudget": 0, "totalUsed": 12500}), "body": b""}
+        if url == "http://127.0.0.1:3001/api/free-tier":
+            return {"status": 200, "text": json.dumps({"summary": {"poolCount": 4, "documentedMonthlyTokens": 0, "unpublishedPools": 4, "creditsBasedPools": 0}, "pools": []}), "body": b""}
+        return {"status": 404, "text": "", "body": b""}
+
+    monkeypatch.setattr(netio, "request", fake_rate_only)
+    ov1 = mod._compute_token_overview(cfg)
+    assert ov1["quota_mode"] == "rate_only"
+    assert ov1["total_budget_tokens"] == 0
+    assert ov1["active_pools_count"] == 4
+    assert ov1["gateway_used_tokens"] == 12500
+
+    # Adding Cerebras (~30M/mo) + Groq (~6M/mo in :3001) computes total budget separately from used tokens
+    mod._UPSTREAM_QUOTA_CACHE.clear()
+    plugins.call("freellmapi_keys", cfg, {"action": "add", "provider": "cerebras", "api_key": "csk-test-token-budget-1"})
+    mod._record_usage("cerebras", 400, 100, 500, model_used="llama-3.3-70b", latency_ms=50)
+
+    def fake_hybrid(method, url, headers=None, data=None, timeout=30.0, max_bytes=1024):
+        if url == "http://127.0.0.1:3001/api/free-tier":
+            return {"status": 200, "text": json.dumps({"summary": {"poolCount": 2, "documentedMonthlyTokens": 6_000_000, "unpublishedPools": 1, "creditsBasedPools": 0}, "pools": [{"platform": "groq", "poolKey": "groq::default"}]}), "body": b""}
+        if url == "http://127.0.0.1:3001/api/fallback/token-usage":
+            return {"status": 200, "text": json.dumps({"totalBudget": 6_000_000, "totalUsed": 1000}), "body": b""}
+        return fake_rate_only(method, url, headers=headers, data=data, timeout=timeout, max_bytes=max_bytes)
+
+    monkeypatch.setattr(netio, "request", fake_hybrid)
+    ov2 = mod._compute_token_overview(cfg)
+    assert ov2["quota_mode"] == "hybrid"
+    assert ov2["used_tokens"] == 500
+    assert ov2["total_budget_tokens"] == 36_000_000
+    assert ov2["remaining_tokens"] == 35_999_000  # 36M minus max(500, 1000)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        u_res = requests.get(f"http://127.0.0.1:{port}/api/freellmapi/usage", timeout=5).json()
+        assert u_res["token_overview"]["total_budget_tokens"] == 36_000_000
+        assert u_res["token_overview"]["used_tokens"] == 500
     finally:
         srv.shutdown()
         srv.server_close()

@@ -672,14 +672,17 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     fl_models = [m.get("id") for m in fmod._available_proxy_models(cfg, include_live=False) if m.get("id")]
                     fl_pool = fmod._load_pool()
+                    fl_entries = fmod._collect_entries(cfg)
+                    fl_usage = fl_pool.get("usage") or {}
                     freellm_summary = {
                         "enabled": True,
-                        "keys_count": len(fmod._collect_entries(cfg)),
+                        "keys_count": len(fl_entries),
                         "models": fl_models,
                         "selected_model": (cfg.get("model") if cfg.get("provider") == "freellmapi" else (cfg.get("provider_models") or {}).get("freellmapi")) or "auto",
                         "last_route": fmod.get_last_route(),
-                        "usage": fl_pool.get("usage") or {},
-                        "usage_by_model": fmod._usage_by_model_rows(fl_pool.get("usage")),
+                        "usage": fl_usage,
+                        "usage_by_model": fmod._usage_by_model_rows(fl_usage),
+                        "token_overview": fmod._compute_token_overview(cfg, entries=fl_entries, usage_obj=fl_usage),
                         "local_key_sync": (not tunneled and self.client_address[0] in ("127.0.0.1", "::1") and local_sync_mod.is_enabled(cfg)),
                     }
                 except Exception:
@@ -1040,6 +1043,7 @@ class Handler(BaseHTTPRequestHandler):
             _json_response(self, {
                 "ok": True,
                 "usage": st.get("usage") or {},
+                "token_overview": st.get("token_overview") or {},
                 "models": st.get("usage_by_model") or [],
                 "keys_count": st.get("keys_count", 0),
                 "cooling_down_count": st.get("cooling_down_count", 0),

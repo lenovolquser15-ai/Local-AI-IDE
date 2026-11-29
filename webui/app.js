@@ -1492,8 +1492,8 @@ function renderModelMenu(st) {
         keysChip.classList.toggle('bad', keysCount === 0);
       }
       const tokChip = $('#mmFreeTokensChip');
-      const totTok = Number((fl.usage && fl.usage.total_tokens) || 0);
-      if (tokChip) tokChip.textContent = totTok > 0 ? ('токенов: ' + totTok.toLocaleString('ru-RU')) : '';
+      const tokSum = summarizeFreeTokenOverview(fl.token_overview, fl.usage, keysCount);
+      if (tokChip) tokChip.textContent = tokSum.shortChip;
 
       const stratsBox = $('#mmFreeStrats');
       if (stratsBox) {
@@ -8789,11 +8789,55 @@ function renderFreeModelMenu(st) {
 
   const foot = $('#fmmFoot');
   if (foot) {
-    const totTok = Number((fl.usage && fl.usage.total_tokens) || 0);
+    const tokSum = summarizeFreeTokenOverview(fl.token_overview, fl.usage, keysCount);
     const lr = fl.last_route || {};
     const routeTxt = lr.raw_model ? ('Последняя: ' + (lr.provider_name || lr.provider || '') + ' / ' + lr.raw_model) : (keysCount > 0 ? 'Готов к работе' : 'Добавьте 1 бесплатный ключ');
-    foot.innerHTML = '<span>' + esc(routeTxt) + '</span><span>' + (totTok > 0 ? ('Токенов: ' + totTok.toLocaleString('ru-RU')) : 'auto + все модели') + '</span>';
+    foot.innerHTML = '<span>' + esc(routeTxt) + '</span><span>' + esc(tokSum.shortChip || 'auto + все модели') + '</span>';
   }
+}
+
+function fmtFreeTokCompact(n) {
+  const num = Number(n || 0);
+  if (num < 1000) return num.toLocaleString('ru-RU');
+  if (num < 1e6) return (num / 1e3).toFixed(num >= 100e3 ? 0 : 1).replace(/\.0$/, '') + 'K';
+  if (num < 1e9) return (num / 1e6).toFixed(num >= 100e6 ? 0 : 1).replace(/\.0$/, '') + 'M';
+  return (num / 1e9).toFixed(2).replace(/\.?0+$/, '') + 'B';
+}
+
+function summarizeFreeTokenOverview(ov, usage, keysCount) {
+  const o = ov || {};
+  const u = usage || {};
+  const used = Number(o.used_tokens !== undefined ? o.used_tokens : (u.total_tokens || 0));
+  const promptTok = Number(o.prompt_tokens !== undefined ? o.prompt_tokens : (u.prompt_tokens || 0));
+  const compTok = Number(o.completion_tokens !== undefined ? o.completion_tokens : (u.completion_tokens || 0));
+  const gwUsed = Number(o.gateway_used_tokens || 0);
+  const budget = Number(o.total_budget_tokens || 0);
+  const rem = (o.remaining_tokens !== null && o.remaining_tokens !== undefined) ? Number(o.remaining_tokens) : null;
+  const unlim = Number(o.unlimited_or_rate_pools || 0);
+  const activePools = Number(o.active_pools_count || 0);
+  const kCnt = Number(keysCount || 0);
+  const hasPools = activePools > 0 || unlim > 0 || kCnt > 0;
+
+  let availHeadline = '0';
+  let availSub = 'добавьте ключи или запустите :3001';
+  let shortChip = '';
+  if (budget > 0) {
+    availHeadline = budget.toLocaleString('ru-RU') + (unlim > 0 ? '+' : '');
+    availSub = 'остаток: ' + (rem !== null ? rem.toLocaleString('ru-RU') : budget.toLocaleString('ru-RU'))
+      + (unlim > 0 ? (' · +' + unlim + ' пулов без кап-лимита') : '');
+    shortChip = 'всего: ' + fmtFreeTokCompact(budget) + (unlim > 0 ? '+' : '')
+      + (used > 0 ? (' · исп.: ' + fmtFreeTokCompact(used)) : '');
+  } else if (hasPools) {
+    availHeadline = '∞ / по RPM';
+    availSub = 'пулов: ' + (activePools || kCnt) + ' (без лимита токенов; есть лимиты RPM/очереди)';
+    shortChip = used > 0 ? ('доступно: ∞ · исп.: ' + fmtFreeTokCompact(used)) : 'доступно: ∞ / по RPM';
+  } else if (used > 0) {
+    shortChip = 'исп.: ' + fmtFreeTokCompact(used);
+  }
+  const usedSub = 'вход: ' + promptTok.toLocaleString('ru-RU')
+    + ' · выход: ' + compTok.toLocaleString('ru-RU')
+    + (gwUsed > 0 ? (' · шлюз :3001: ' + gwUsed.toLocaleString('ru-RU')) : '');
+  return { used, availHeadline, availSub, usedSub, shortChip };
 }
 
 function fmtRelTime(ts) {
@@ -8835,11 +8879,11 @@ function renderFreeLLMPage(uData, mData) {
     meta.textContent = 'встроенный роутер: ' + (uData.router_url || 'http://127.0.0.1:7788/api/freellmapi/v1')
       + (gw.alive ? (' · внешний Node-шлюз активен (' + gw.url + ')') : ' · работает в процессе без Node.js');
   }
-  if ($('#flSumTokens')) $('#flSumTokens').textContent = Number(usage.total_tokens || 0).toLocaleString('ru-RU');
-  if ($('#flSumTokensSub')) {
-    $('#flSumTokensSub').textContent = 'вход: ' + Number(usage.prompt_tokens || 0).toLocaleString('ru-RU')
-      + ' · выход: ' + Number(usage.completion_tokens || 0).toLocaleString('ru-RU');
-  }
+  const tokSum = summarizeFreeTokenOverview(uData && uData.token_overview, usage, uData && uData.keys_count);
+  if ($('#flSumAvailTokens')) $('#flSumAvailTokens').textContent = tokSum.availHeadline;
+  if ($('#flSumAvailTokensSub')) $('#flSumAvailTokensSub').textContent = tokSum.availSub;
+  if ($('#flSumTokens')) $('#flSumTokens').textContent = tokSum.used.toLocaleString('ru-RU');
+  if ($('#flSumTokensSub')) $('#flSumTokensSub').textContent = tokSum.usedSub;
   if ($('#flSumReqs')) $('#flSumReqs').textContent = Number(usage.requests || 0).toLocaleString('ru-RU');
   if ($('#flSumReqsSub')) $('#flSumReqsSub').textContent = 'переключений 429: ' + Number(usage.failovers || 0);
   if ($('#flSumKeys')) $('#flSumKeys').textContent = String(uData.keys_count || 0);
