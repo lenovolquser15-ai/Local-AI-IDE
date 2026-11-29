@@ -1324,6 +1324,7 @@ function setView(name) {
   }
   if (name === 'lm') refreshLM();
   if (name === 'freellmapi' && typeof refreshFreeLLMPage === 'function') refreshFreeLLMPage();
+  else if (typeof stopFreeClipWatch === 'function') stopFreeClipWatch();
   if (name === 'dashboard') refreshDashboard();
   else if (typeof dashTimer !== 'undefined' && dashTimer) { clearTimeout(dashTimer); dashTimer = null; }
   if (name === 'cluster') refreshCluster();
@@ -8974,7 +8975,117 @@ function renderFreeLLMPage(uData, mData) {
       catGrid.appendChild(card);
     });
   }
+
+  const lPanel = $('#flLocalSyncPanel');
+  if (lPanel) {
+    lPanel.hidden = !(uData && uData.local_key_sync);
+    if (!lPanel.hidden) {
+      const checksBox = $('#flLocalProvChecks');
+      if (checksBox) {
+        const activeProvs = new Set((uData.keys || []).map((k) => k.provider));
+        checksBox.innerHTML = '';
+        (uData.providers || []).forEach((p) => {
+          const has = activeProvs.has(p.id);
+          const lbl = document.createElement('label');
+          lbl.className = 'fl-local-chk' + (has ? ' done' : '');
+          lbl.innerHTML = '<input type="checkbox" value="' + esc(p.id) + '" ' + (has ? '' : 'checked') + '>'
+            + '<span>' + (has ? '✅ ' : '') + esc(p.name) + '</span>';
+          checksBox.appendChild(lbl);
+        });
+      }
+    }
+  }
 }
+
+let flClipTimer = null;
+function stopFreeClipWatch() {
+  if (flClipTimer) {
+    clearInterval(flClipTimer);
+    flClipTimer = null;
+  }
+  const chk = $('#flLocalClipWatch');
+  if (chk && chk.checked) chk.checked = false;
+}
+
+async function pollClipboardForKey(quiet) {
+  let clipTxt = null;
+  try {
+    if (navigator.clipboard && navigator.clipboard.readText && document.hasFocus()) {
+      clipTxt = await navigator.clipboard.readText();
+    }
+  } catch (e) {}
+  const body = typeof clipTxt === 'string' ? { text: clipTxt } : {};
+  const res = await fetch('/api/freellmapi/local/clipboard', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  }).then((r) => r.json()).catch(() => ({ ok: false }));
+  if (res && res.added) {
+    pushNotice('Пойман ключ ' + res.provider + ' (' + res.masked_key + ') из буфера!', 'ok');
+    if ($('#flLocalSyncNote')) $('#flLocalSyncNote').textContent = 'Добавлен ключ ' + res.provider + ' (' + res.masked_key + ')';
+    await refreshState();
+    await refreshFreeLLMPage();
+  } else if (!quiet && res) {
+    if (res.already_present) pushNotice('Ключ ' + res.provider + ' из буфера уже в пуле', 'warn');
+    else pushNotice('В буфере не найден новый API-ключ (скопируй ключ gsk_/csk-/AIza/sk-or-/...)', 'warn');
+  }
+}
+
+$('#flLocalSyncBtn')?.addEventListener('click', async () => {
+  const btn = $('#flLocalSyncBtn');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/freellmapi/local/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    }).then((r) => r.json());
+    if (!res.ok) {
+      pushNotice(res.error || 'Ошибка локального заполнения', 'bad');
+      return;
+    }
+    const msg = 'Синхронизировано записей: ' + (res.synced || 0) + ' · всего ключей: ' + (res.total_keys || 0);
+    pushNotice(msg, 'ok');
+    if ($('#flLocalSyncNote')) $('#flLocalSyncNote').textContent = msg + ((res.notes && res.notes.length) ? (' · ' + res.notes[0]) : '');
+    await refreshState();
+    await refreshFreeLLMPage();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+$('#flLocalOpenSelectedBtn')?.addEventListener('click', async () => {
+  const checked = Array.from(document.querySelectorAll('#flLocalProvChecks input:checked')).map((el) => el.value);
+  if (!checked.length) {
+    pushNotice('Отметь галочкой провайдеров, которые нужно открыть', 'warn');
+    return;
+  }
+  const res = await fetch('/api/freellmapi/local/open', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ providers: checked }),
+  }).then((r) => r.json());
+  if (res.ok) {
+    pushNotice('Открыто в браузере: ' + (res.opened || []).length + '. Пройди вход/капчу на 1 акк и копируй ключи (Ctrl+C).', 'ok');
+    const watch = $('#flLocalClipWatch');
+    if (watch && !watch.checked) {
+      watch.checked = true;
+      watch.dispatchEvent(new Event('change'));
+    }
+  }
+});
+
+$('#flLocalClipOnceBtn')?.addEventListener('click', () => pollClipboardForKey(false));
+$('#flLocalClipWatch')?.addEventListener('change', (e) => {
+  if (flClipTimer) { clearInterval(flClipTimer); flClipTimer = null; }
+  if (e.target.checked) {
+    pollClipboardForKey(true);
+    flClipTimer = setInterval(() => pollClipboardForKey(true), 1200);
+    if ($('#flLocalSyncNote')) $('#flLocalSyncNote').textContent = 'Автозахват включён: просто копируй ключи (Ctrl+C) в браузере';
+  } else {
+    if ($('#flLocalSyncNote')) $('#flLocalSyncNote').textContent = 'Автозахват выключен';
+  }
+});
 
 $('#flRefreshBtn')?.addEventListener('click', () => refreshFreeLLMPage());
 $('#flUseInChatBtn')?.addEventListener('click', async () => {

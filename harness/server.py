@@ -32,6 +32,7 @@ from . import mcp_client as mcp_mod
 from . import voice as voice_mod
 from . import unsloth_trainer as train_mod
 from . import files as files_mod
+from . import local_sync as local_sync_mod
 
 
 def _obscura_status_safe(cfg):
@@ -679,6 +680,7 @@ class Handler(BaseHTTPRequestHandler):
                         "last_route": fmod.get_last_route(),
                         "usage": fl_pool.get("usage") or {},
                         "usage_by_model": fmod._usage_by_model_rows(fl_pool.get("usage")),
+                        "local_key_sync": (not tunneled and self.client_address[0] in ("127.0.0.1", "::1") and local_sync_mod.is_enabled(cfg)),
                     }
                 except Exception:
                     freellm_summary = None
@@ -1044,6 +1046,7 @@ class Handler(BaseHTTPRequestHandler):
                 "upstream_gateway": st.get("upstream_gateway") or {},
                 "providers": mod.PROVIDERS_CATALOG,
                 "strategies": list(mod.STRATEGIES),
+                "local_key_sync": (not tunneled and self.client_address[0] in ("127.0.0.1", "::1") and local_sync_mod.is_enabled(load())),
             })
             return
 
@@ -1386,6 +1389,50 @@ class Handler(BaseHTTPRequestHandler):
             with _PROBE["lock"]:
                 _PROBE["at"] = 0.0
             _json_response(self, {"ok": True, "usage": usage, "models": []})
+            return
+        if path in ("/api/freellmapi/local/sync", "/api/freellmapi/local/open", "/api/freellmapi/local/clipboard"):
+            cfg = load()
+            if remote.is_tunnel(self.headers) or self.client_address[0] not in ("127.0.0.1", "::1") or not local_sync_mod.is_enabled(cfg):
+                _json_response(self, {"ok": False, "error": "Локальная синхронизация доступна только локально и отключена по умолчанию"}, 403)
+                return
+            mod = _freellmapi_module()
+            if not mod:
+                _json_response(self, {"ok": False, "error": "freellmapi plugin is not enabled"}, 404)
+                return
+            if path == "/api/freellmapi/local/sync":
+                res = local_sync_mod.sync_local_sources(cfg, mod)
+                if res.get("ok"):
+                    with _PROBE["lock"]:
+                        _PROBE["at"] = 0.0
+                _json_response(self, res, 200 if res.get("ok") else 400)
+                return
+            if path == "/api/freellmapi/local/open":
+                res = local_sync_mod.open_provider_pages(body.get("providers") or [], mod)
+                _json_response(self, res)
+                return
+            raw_clip = body.get("text") if isinstance(body.get("text"), str) else local_sync_mod.read_clipboard_text()
+            hit = local_sync_mod.detect_key_in_text(raw_clip)
+            if not hit:
+                _json_response(self, {"ok": True, "found": False})
+                return
+            existing_ids = {e["id"] for e in mod._collect_entries(cfg)}
+            kid = mod._key_id(hit["provider"], hit["api_key"])
+            if kid in existing_ids:
+                _json_response(self, {"ok": True, "found": True, "already_present": True, "provider": hit["provider"]})
+                return
+            added = mod._tool_keys(cfg, {"action": "add", **hit})
+            if added.get("ok"):
+                with _PROBE["lock"]:
+                    _PROBE["at"] = 0.0
+            _json_response(self, {
+                "ok": bool(added.get("ok")),
+                "found": True,
+                "added": bool(added.get("ok")),
+                "provider": added.get("provider") or hit["provider"],
+                "masked_key": added.get("masked_key") or "",
+                "total_keys": added.get("total_keys"),
+                "error": added.get("error"),
+            }, 200 if added.get("ok") else 400)
             return
         if path == "/api/provider/start":
             try:

@@ -430,6 +430,81 @@ def test_freellmapi_server_endpoints_and_provider_switching(isolated_freellmapi_
         assert add_custom["ok"] is True
         mods2 = requests.get(f"{base}/api/freellmapi/models", timeout=5).json()
         assert "mygw/custom-flagship-x" in mods2["models"]
+
+        # Local-only 1-click key sync is disabled by default
+        deny = requests.post(f"{base}/api/freellmapi/local/sync", json={}, timeout=5)
+        assert deny.status_code == 403
+        st_off = requests.get(f"{base}/api/state", timeout=5).json()
+        assert st_off["freellmapi"]["local_key_sync"] is False
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_freellmapi_local_sync_folder_admin_issue_and_clipboard(isolated_freellmapi_env, monkeypatch):
+    """When explicitly enabled in local config, local_sync scans folder, calls /admin/api-keys & /dashboard/register, and parses strict clipboard keys."""
+    cfg = isolated_freellmapi_env["cfg"]
+    sync_dir = isolated_freellmapi_env["root"] / "user_provider_dir"
+    sub_dir = sync_dir / "engine"
+    sub_dir.mkdir(parents=True)
+    (sub_dir / ".env").write_text(
+        "GATEWAY_API_KEY=local-gw-secret-key\nGATEWAY_HOST=127.0.0.1\nGATEWAY_PORT=8080\n",
+        encoding="utf-8",
+    )
+    (sync_dir / "keys_note.txt").write_text("GROQ_HINT=gsk_1234567890abcdefghijklmno\n", encoding="utf-8")
+
+    cfg["local_key_sync"] = {
+        "enabled": True,
+        "dir": str(sync_dir),
+        "admin_issue": [{
+            "provider": "local_adm",
+            "url": "https://my-own-gw.local",
+            "admin_key": "sk-admin-test",
+            "token_limit": 0,
+        }],
+        "self_register": [{
+            "provider": "self_reg_gw",
+            "url": "https://self-reg-gw.local",
+            "daily_drip": 10000000,
+        }],
+    }
+    config_mod.save(cfg)
+
+    def fake_req(method, url, headers=None, body=None, timeout=30.0, max_bytes=1024):
+        if url.endswith("/admin/api-keys"):
+            pl = json.loads(body.decode("utf-8"))
+            assert pl["token_limit"] == 0
+            return {"status": 201, "text": json.dumps({"api_key": "sk-live-unlimited-999"}), "body": b""}
+        if url.endswith("/dashboard/register"):
+            return {"status": 201, "text": json.dumps({"api_key": "sk-live-selfreg-888"}), "body": b""}
+        return {"status": 404, "text": "", "body": b""}
+
+    monkeypatch.setattr(netio, "request", fake_req)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        st_on = requests.get(f"{base}/api/state", timeout=5).json()
+        assert st_on["freellmapi"]["local_key_sync"] is True
+
+        sync_res = requests.post(f"{base}/api/freellmapi/local/sync", json={}, timeout=5).json()
+        assert sync_res["ok"] is True
+        provs = {x["provider"] for x in sync_res["added"]}
+        assert {"ai_provider_local", "groq", "local_adm", "self_reg_gw"} <= provs
+
+        # Non-key clipboard text is ignored safely; real API key prefix is detected and added
+        c1 = requests.post(f"{base}/api/freellmapi/local/clipboard", json={"text": "just ordinary text"}, timeout=5).json()
+        assert c1["ok"] is True and c1["found"] is False
+
+        c2 = requests.post(
+            f"{base}/api/freellmapi/local/clipboard",
+            json={"text": "AIzaSyClipboardFakeKey0000000000000000"},
+            timeout=5,
+        ).json()
+        assert c2["ok"] is True and c2["added"] is True and c2["provider"] == "gemini"
     finally:
         srv.shutdown()
         srv.server_close()

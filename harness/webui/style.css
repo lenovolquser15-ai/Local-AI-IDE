@@ -3483,6 +3483,31 @@ html[data-theme="light"] .cbench-cnt {
   color: var(--text-3);
   line-height: 1.35;
 }
+.fl-local-sync {
+  margin-top: 14px;
+  border-color: rgba(86, 134, 254, .45);
+  background: rgba(86, 134, 254, .06);
+}
+.fl-local-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.fl-local-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--l1);
+  background: var(--layer-1);
+  font-size: 12px;
+  cursor: pointer;
+}
+.fl-local-chk.done {
+  border-color: rgba(34, 197, 94, .4);
+  color: var(--ok-soft);
+}
 @media (max-width: 768px) {
   .composer-chips { flex: 1 1 auto; }
   .composer-chips .model-chip { max-width: calc(50% - 3px); }
