@@ -4,7 +4,7 @@
 > tool use (shell, files, browser via CDP, multi-engine web search), goal mode with
 > automatic context compaction, session history with Markdown export, Windows build via PyInstaller.
 >
-> **Quick start (Windows):** download `LocalHarness-Setup-v1.0.8.2.exe` from
+> **Quick start (Windows):** download `LocalHarness-Setup-v1.0.9.exe` from
 > [Releases](https://github.com/lenovolquser15-ai/Local-AI-IDE/releases) (or use the portable zip),
 > install LM Studio and load a model. The UI opens at `http://127.0.0.1:7788`.
 > From source: Python 3.10+, deps from `requirements.txt`, `python -m harness serve`.
@@ -39,6 +39,13 @@
 ![Планировщик и Автоматизации: расписание промптов агента и команд Shell](docs/screenshots/ui-schedule.png)
 
 ![Настройки в шторке: Голос 2.0 (запись WAV-клона с микрофона, скорость и тон), локальная база знаний RAG, MCP-серверы и термозащита GPU](docs/screenshots/ui-settings.png)
+
+## Что нового в v1.0.9
+
+- **⚡ Авторский плагин FreeLLMAPI из коробки**: нативная интеграция бесплатных провайдеров (Groq, Cerebras, Gemini, OpenRouter `:free`, Mistral, GitHub Models, NVIDIA NIM, SambaNova, HuggingFace и пользовательские OpenAI-совместимые шлюзы) с режимами `auto` / `auto:coder` / `auto:smart` / `auto:fast` / `auto:balanced`, потоковым SSE-стримингом ответов, авто-ротацией и 429 failover.
+- **🧠 Удобное меню моделей и отдельная вкладка «⚡ FreeLLMAPI»**: быстрый выбор `auto` или любой конкретной модели прямо рядом с основным селектором чата, раздельный учёт **доступных токенов (бюджет/остаток пула)** и **использованных токенов**, статистика по каждой модели и провайдеру, параллельная проверка всех ключей с замером задержки (мс) и карточка быстрого старта за 30 секунд.
+- **🚀 Интеграция оригинального Node.js-шлюза `tashfeenahmed/freellmapi` (`:3001`)**: установка, сборка с генерацией `ENCRYPTION_KEY`, запуск/остановка в 1 клик, опциональный автозапуск `:3001` вместе с LocalHarness и автосинхронизация единого ключа `freellmapi-…` на локальном хосте.
+- **⬆️ Проверка обновлений и укрепление ядра**: неблокирующая проверка новых релизов на GitHub (`/api/update/check`) с бейджем в шапке, прямой обход DNS для `127.0.0.1`/`localhost` в `dnsfix` и кэшированный опрос шлюза в `/api/state`.
 
 ## Что нового в v1.0.8.2
 

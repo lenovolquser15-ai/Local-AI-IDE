@@ -372,7 +372,34 @@ class LLM:
         mod = self._freellmapi_mod()
         if mod is not None:
             req_model = str(body.get("model") or self.model or "auto").strip() or "auto"
-            res = mod._route_chat_completion(self.cfg, body, strategy=req_model)
+            splitter = ThinkSplitter(self.reason_cb) if stream else None
+            stream_acc = {"content": [], "reasoning": []}
+
+            def _on_free_delta(delta):
+                if not isinstance(delta, dict):
+                    return
+                if delta.get("usage"):
+                    self.meter.usage(delta["usage"])
+                r_txt = delta.get("reasoning") or ""
+                if r_txt:
+                    stream_acc["reasoning"].append(r_txt)
+                    if self.reason_cb:
+                        self.reason_cb(r_txt)
+                piece = delta.get("content") or ""
+                if piece:
+                    self.meter.piece(piece)
+                    vis = splitter.feed(piece) if splitter else piece
+                    if vis:
+                        stream_acc["content"].append(vis)
+                        if self.stream_cb:
+                            self.stream_cb(vis)
+
+            res = mod._route_chat_completion(
+                self.cfg,
+                body,
+                strategy=req_model,
+                on_delta=_on_free_delta if stream else None,
+            )
             if not res.get("ok"):
                 raise LLMError(res.get("error") or "FreeLLMAPI routing failed")
             self.last_route = {
@@ -384,6 +411,25 @@ class LLM:
                 "strategy": res.get("strategy") or ("explicit" if not mod._is_auto_strategy(req_model) else req_model),
                 "failovers": int(res.get("failovers") or 0),
             }
+            if stream and res.get("streamed"):
+                tail = splitter.flush() if splitter else ""
+                if tail:
+                    stream_acc["content"].append(tail)
+                    if self.stream_cb:
+                        self.stream_cb(tail)
+                data = res.get("data") or {}
+                self.meter.usage(data.get("usage") or {})
+                self.meter.finish()
+                ch0 = (data.get("choices") or [{}])[0]
+                msg_out = dict(ch0.get("message") or {})
+                msg_out["role"] = msg_out.get("role") or "assistant"
+                msg_out["content"] = "".join(stream_acc["content"])
+                reason_all = ("".join(stream_acc["reasoning"]) + (splitter.reason if splitter else "")).strip()
+                if reason_all:
+                    msg_out["reasoning"] = reason_all
+                msg_out.setdefault("tool_calls", [])
+                msg_out["finish_reason"] = ch0.get("finish_reason") or "stop"
+                return msg_out
             return self._finish_json_payload(res["data"], emit_stream=stream)
         url = self.base + "/chat/completions"
         try:

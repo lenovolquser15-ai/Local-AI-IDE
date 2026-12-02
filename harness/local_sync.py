@@ -4,11 +4,9 @@ Disabled by default (`config.local_key_sync.enabled` is false/absent), so public
 installations never see local-only controls or directories. When enabled in the
 user's local config.json, provides:
 1. Local folder scanning (.env, JSON, text token files, configured local gateways).
-2. Self-service key issuance against operator's own token_abuse_engine gateway
-   (`POST /dashboard/register`, no third-party CAPTCHA interaction).
-3. Opening official provider API-key pages in the user's desktop browser so the
-   user can complete login/CAPTCHA themselves on their own single account, plus
-   strict prefix-matched clipboard API-key capture.
+2. Opening official provider API-key pages in the user's desktop browser so the
+   user can complete login manually on their own account, plus strict
+   prefix-matched clipboard API-key capture.
 """
 import ctypes
 import json
@@ -114,7 +112,7 @@ def _scan_dir_for_keys(sync_dir, fmod):
                 for item in res.get("added") or []:
                     item["via"] = os.path.basename(os.path.dirname(ep)) or ".env"
                     found.append(item)
-            # Also detect local token_abuse_engine GATEWAY_API_KEY + GATEWAY_HOST/PORT in .env
+            # Also detect local OpenAI-compatible gateway GATEWAY_API_KEY + GATEWAY_HOST/PORT in .env
             kv = {}
             for raw_line in raw.splitlines():
                 line = raw_line.strip()
@@ -182,7 +180,7 @@ def _scan_dir_for_keys(sync_dir, fmod):
 
 
 def sync_local_sources(cfg, fmod):
-    """Run local 1-click key fill: configured gateways + sync_dir scan + optional /dashboard/register."""
+    """Run local 1-click key fill: configured personal gateways + local directory .env scan."""
     lcfg = sync_config(cfg)
     if not lcfg.get("enabled"):
         return {"ok": False, "error": "local_key_sync is not enabled"}
@@ -212,7 +210,7 @@ def sync_local_sources(cfg, fmod):
     if sdir:
         added.extend(_scan_dir_for_keys(sdir, fmod))
 
-    # 3. Admin-issued unlimited/high-quota client keys on user's own gateway (POST /admin/api-keys)
+    # 3. Optional operator-authenticated key sync on user's own local gateway (POST /admin/api-keys)
     for adm in lcfg.get("admin_issue") or []:
         if not isinstance(adm, dict) or not adm.get("url") or not adm.get("admin_key"):
             continue
@@ -258,49 +256,6 @@ def sync_local_sources(cfg, fmod):
                 notes.append(f"{prov}: /admin/api-keys HTTP {resp.get('status')}")
         except Exception as exc:
             notes.append(f"{prov}: админ-шлюз недоступен ({type(exc).__name__})")
-
-    # 4. Self-register a client key on user's own token_abuse_engine gateway (/dashboard/register)
-    for reg in lcfg.get("self_register") or []:
-        if not isinstance(reg, dict) or not reg.get("url"):
-            continue
-        reg_url = str(reg["url"]).rstrip("/")
-        prov = str(reg.get("provider") or "self_gw").strip().lower()
-        existing = fmod._collect_entries(cfg, provider_filter=prov)
-        if existing and not reg.get("force"):
-            notes.append(f"{prov}: ключ шлюза уже в пуле")
-            continue
-        endpoint = reg_url + ("/dashboard/register" if not reg_url.endswith("/register") else "")
-        gw_base = str(reg.get("base_url") or (re.sub(r"/dashboard/register$", "", endpoint).rstrip("/") + "/v1"))
-        try:
-            resp = netio.request(
-                "POST",
-                endpoint,
-                headers={"Content-Type": "application/json", "Accept": "application/json"},
-                data=json.dumps({"name": reg.get("name") or "localharness", "daily_drip": int(reg.get("daily_drip") or 100000)}).encode("utf-8"),
-                timeout=6.0,
-                max_bytes=65536,
-            )
-            if 200 <= int(resp.get("status") or 0) < 300:
-                payload = json.loads(resp.get("text") or "{}")
-                new_key = str(payload.get("api_key") or "").strip()
-                if new_key:
-                    res = fmod._tool_keys(cfg, {
-                        "action": "add",
-                        "provider": prov,
-                        "label": reg.get("label") or prov,
-                        "base_url": gw_base,
-                        "api_key": new_key,
-                        "priority": int(reg.get("priority") or 4),
-                        "models": reg.get("models") if isinstance(reg.get("models"), dict) else None,
-                    })
-                    if res.get("ok"):
-                        added.append({**res, "via": "dashboard/register"})
-                else:
-                    notes.append(f"{prov}: ответ без api_key")
-            else:
-                notes.append(f"{prov}: /dashboard/register HTTP {resp.get('status')}")
-        except Exception as exc:
-            notes.append(f"{prov}: шлюз недоступен ({type(exc).__name__})")
 
     return {
         "ok": True,

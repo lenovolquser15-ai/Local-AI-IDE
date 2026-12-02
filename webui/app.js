@@ -8851,6 +8851,7 @@ function fmtRelTime(ts) {
 }
 
 let freePageCache = null;
+let flKeyTestMap = {};
 async function refreshFreeLLMPage() {
   if (!$('#viewFreeLLM')) return;
   try {
@@ -8987,8 +8988,15 @@ function renderFreeLLMPage(uData, mData) {
   if (keyList) {
     keyList.innerHTML = '';
     (uData.keys || []).forEach((k) => {
+      const tr = flKeyTestMap[k.id];
+      const pingBadge = tr
+        ? (tr.alive
+            ? '<span class="mm-state-pill loaded">● OK · ' + tr.latency_ms + 'мс · ' + tr.models_found + ' мод.</span>'
+            : '<span class="mm-state-pill bad">✕ ошибка' + (tr.status ? (' ' + tr.status) : '') + ' · ' + tr.latency_ms + 'мс</span>')
+        : '';
       const item = node('div', 'mm-free-keyitem',
         '<span><strong>' + esc(k.provider) + '</strong> · ' + esc(k.masked_key || '') + ' <span class="page-sub">(' + esc(k.source || 'pool') + ')</span></span>'
+        + pingBadge
         + (k.cooling_down_sec > 0 ? '<span class="mm-state-pill disk">429 ' + k.cooling_down_sec + 'с</span>' : ''));
       if (k.source === 'pool' && k.id) {
         const delBtn = node('button', 'mm-free-del', '✕');
@@ -9041,6 +9049,10 @@ function renderFreeLLMPage(uData, mData) {
   }
 
   const up = (uData && uData.upstream) || {};
+  const onboard = $('#flOnboardCard');
+  if (onboard) {
+    onboard.hidden = Boolean(Number(uData.keys_count || 0) > 0 || up.running);
+  }
   const upPanel = $('#flUpstreamPanel');
   if (upPanel) {
     const pill = $('#flUpstreamPill');
@@ -9051,6 +9063,7 @@ function renderFreeLLMPage(uData, mData) {
     const aOpen = $('#flUpOpenLink');
     const bSync = $('#flUpSyncKeyBtn');
     const prefChk = $('#flUpPreferChk');
+    const autoChk = $('#flUpAutostartChk');
     const installed = Boolean(up.installed && up.built);
     const running = Boolean(up.running);
     const ready = Boolean(up.ready);
@@ -9092,6 +9105,7 @@ function renderFreeLLMPage(uData, mData) {
     if (bStop) bStop.hidden = !running;
     if (bSync) bSync.hidden = !running;
     if (prefChk) prefChk.checked = up.prefer_upstream_gateway !== false;
+    if (autoChk) autoChk.checked = Boolean(up.auto_start_upstream);
   }
 }
 
@@ -9201,9 +9215,11 @@ async function runUpstreamAction(action, payload) {
       return res;
     }
     if (action === 'install') pushNotice('Шлюз :3001 установлен и собран!', 'ok');
+    else if (action === 'install_and_start') pushNotice('Шлюз :3001 установлен, запущен' + (res.synced_key ? ' и ключ синхронизирован!' : '!'), 'ok');
     else if (action === 'start') pushNotice('Шлюз :3001 запущен' + (res.synced_key ? ' и ключ синхронизирован!' : '!'), 'ok');
     else if (action === 'stop') pushNotice(res.note || 'Шлюз :3001 остановлен', 'ok');
     else if (action === 'sync_key') pushNotice('Единый ключ ' + (res.masked_key || '') + ' привязан к LocalHarness!', 'ok');
+    else if (action === 'set_autostart') pushNotice(res.auto_start_upstream ? 'Автозапуск :3001 включён' : 'Автозапуск :3001 выключен', 'ok');
     await refreshState();
     await refreshFreeLLMPage();
     return res;
@@ -9214,12 +9230,20 @@ async function runUpstreamAction(action, payload) {
   }
 }
 
-$('#flUpInstallBtn')?.addEventListener('click', () => runUpstreamAction('install'));
+$('#flUpInstallBtn')?.addEventListener('click', () => runUpstreamAction('install_and_start'));
+$('#flOnboardUpBtn')?.addEventListener('click', () => runUpstreamAction('install_and_start'));
+$('#flOnboardFocusKeyBtn')?.addEventListener('click', () => {
+  const inp = $('#flPageKeyInput');
+  if (inp) { inp.scrollIntoView({ behavior: 'smooth', block: 'center' }); inp.focus(); }
+});
 $('#flUpStartBtn')?.addEventListener('click', () => runUpstreamAction('start'));
 $('#flUpStopBtn')?.addEventListener('click', () => runUpstreamAction('stop'));
 $('#flUpSyncKeyBtn')?.addEventListener('click', () => runUpstreamAction('sync_key'));
 $('#flUpPreferChk')?.addEventListener('change', (e) => {
   runUpstreamAction('set_prefer', { prefer: Boolean(e.target.checked) });
+});
+$('#flUpAutostartChk')?.addEventListener('change', (e) => {
+  runUpstreamAction('set_autostart', { enabled: Boolean(e.target.checked) });
 });
 $('#flUseInChatBtn')?.addEventListener('click', async () => {
   const st = stateCache || {};
@@ -9286,15 +9310,40 @@ $('#flPageKeyTestBtn')?.addEventListener('click', async () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: 'test' }),
     }).then((r) => r.json());
-    if (!res.ok) pushNotice(res.error || 'Ошибка проверки ключей', 'warn');
-    else {
-      const txt = (res.results || []).map((x) => x.provider + ': ' + (x.alive ? ('OK (' + x.models_found + ' мод.)') : 'ошибка')).join(' · ');
-      pushNotice('Проверка ключей: ' + (txt || 'пусто'), 'ok');
+    if (!res.ok) {
+      pushNotice(res.error || 'Ошибка проверки ключей', 'warn');
+    } else {
+      flKeyTestMap = {};
+      (res.results || []).forEach((x) => { if (x.id) flKeyTestMap[x.id] = x; });
+      const aliveCnt = Number(res.alive_count || 0);
+      const totalCnt = Number(res.tested || (res.results || []).length);
+      const sumEl = $('#flKeyTestSummary');
+      if (sumEl) {
+        sumEl.hidden = false;
+        sumEl.textContent = 'Проверка завершена: рабочих ' + aliveCnt + ' из ' + totalCnt + ' ключей.';
+      }
+      if (freePageCache) renderFreeLLMPage(freePageCache.usageData, freePageCache.modelsData);
+      pushNotice('Проверка ключей: рабочих ' + aliveCnt + ' из ' + totalCnt, aliveCnt > 0 ? 'ok' : 'warn');
     }
   } finally {
     if (btn) btn.disabled = false;
   }
 });
+
+async function checkAppUpdates(force) {
+  try {
+    const res = await fetch('/api/update/check' + (force ? '?force=1' : '')).then((r) => r.json());
+    const badge = $('#updateBadgeLink');
+    const avail = Boolean(res && res.ok && (res.available || res.update_available));
+    if (badge && avail && res.latest) {
+      badge.href = res.html_url || res.release_url || 'https://github.com/lenovolquser15-ai/Local-AI-IDE/releases';
+      badge.textContent = '⬆️ v' + res.latest;
+      badge.title = 'Доступна новая версия LocalHarness v' + res.latest + ' (у вас v' + (res.current || '') + ')';
+      badge.hidden = false;
+    }
+  } catch (e) {}
+}
+setTimeout(() => checkAppUpdates(false), 3500);
 $('#flBatchEnvBtn')?.addEventListener('click', async () => {
   const box = $('#flBatchEnvInput');
   const text = box ? box.value.trim() : '';

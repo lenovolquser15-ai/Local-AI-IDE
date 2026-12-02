@@ -444,7 +444,7 @@ def test_freellmapi_server_endpoints_and_provider_switching(isolated_freellmapi_
 
 
 def test_freellmapi_local_sync_folder_admin_issue_and_clipboard(isolated_freellmapi_env, monkeypatch):
-    """When explicitly enabled in local config, local_sync scans folder, calls /admin/api-keys & /dashboard/register, and parses strict clipboard keys."""
+    """When explicitly enabled in local config, local_sync scans folder, calls /admin/api-keys, and parses strict clipboard keys."""
     cfg = isolated_freellmapi_env["cfg"]
     sync_dir = isolated_freellmapi_env["root"] / "user_provider_dir"
     sub_dir = sync_dir / "engine"
@@ -464,11 +464,6 @@ def test_freellmapi_local_sync_folder_admin_issue_and_clipboard(isolated_freellm
             "admin_key": "sk-admin-test",
             "token_limit": 0,
         }],
-        "self_register": [{
-            "provider": "self_reg_gw",
-            "url": "https://self-reg-gw.local",
-            "daily_drip": 10000000,
-        }],
     }
     config_mod.save(cfg)
 
@@ -477,8 +472,6 @@ def test_freellmapi_local_sync_folder_admin_issue_and_clipboard(isolated_freellm
             pl = json.loads(data.decode("utf-8"))
             assert pl["token_limit"] == 0
             return {"status": 201, "text": json.dumps({"api_key": "sk-live-unlimited-999"}), "body": b""}
-        if url.endswith("/dashboard/register"):
-            return {"status": 201, "text": json.dumps({"api_key": "sk-live-selfreg-888"}), "body": b""}
         return {"status": 404, "text": "", "body": b""}
 
     monkeypatch.setattr(netio, "request", fake_req)
@@ -495,7 +488,7 @@ def test_freellmapi_local_sync_folder_admin_issue_and_clipboard(isolated_freellm
         sync_res = requests.post(f"{base}/api/freellmapi/local/sync", json={}, timeout=5).json()
         assert sync_res["ok"] is True
         provs = {x["provider"] for x in sync_res["added"]}
-        assert {"ai_provider_local", "groq", "local_adm", "self_reg_gw"} <= provs
+        assert {"ai_provider_local", "groq", "local_adm"} <= provs
 
         # Non-key clipboard text is ignored safely; real API key prefix is detected and added
         c1 = requests.post(f"{base}/api/freellmapi/local/clipboard", json={"text": "just ordinary text"}, timeout=5).json()
@@ -748,3 +741,61 @@ def test_freellmapi_gateway_bugfixes_prefix_raw_model_and_network_failover(isola
     before = len(sent_gw_models)
     r4 = mod._route_chat_completion(cfg, {"model": "groq/llama-3.3-70b-versatile", "messages": [{"role": "user", "content": "hi"}]})
     assert r4["ok"] is True and r4["routed_via"] == "builtin_pool" and len(sent_gw_models) == before
+
+
+def test_freellmapi_key_ping_autostart_and_github_update_check(isolated_freellmapi_env, monkeypatch):
+    """Verify parallel key test with latency_ms, :3001 autostart toggle, and /api/update/check."""
+    cfg = isolated_freellmapi_env["cfg"]
+    plugins.call("freellmapi_keys", cfg, {"action": "add", "provider": "groq", "api_key": "gsk_ping_test_1234567890"})
+
+    def fake_req(method, url, headers=None, data=None, timeout=30.0, max_bytes=1024):
+        if "groq.com" in url and url.endswith("/models"):
+            return {"status": 200, "text": json.dumps({"data": [{"id": "llama-3.3-70b-versatile"}]}), "body": b""}
+        if "api.github.com/repos/" in url:
+            return {
+                "status": 200,
+                "text": json.dumps({
+                    "tag_name": "v9.9.9",
+                    "name": "LocalHarness v9.9.9",
+                    "html_url": "https://github.com/lenovolquser15-ai/Local-AI-IDE/releases/tag/v9.9.9",
+                    "published_at": "2026-12-02T12:00:00Z",
+                    "body": "Release notes",
+                }),
+                "body": b"",
+            }
+        return {"status": 404, "text": "", "body": b""}
+
+    monkeypatch.setattr(netio, "request", fake_req)
+
+    # Parallel key ping returns latency_ms & alive_count
+    tested = plugins.call("freellmapi_keys", cfg, {"action": "test"})
+    assert tested["ok"] is True and tested["alive_count"] == 1
+    assert tested["results"][0]["alive"] is True and tested["results"][0]["latency_ms"] >= 1
+
+    monkeypatch.setattr(
+        server.updater_mod,
+        "check_update",
+        lambda force=False: {
+            "ok": True,
+            "current": server.LOCALHARNESS,
+            "latest": "9.9.9",
+            "available": True,
+            "html_url": "https://github.com/lenovolquser15-ai/Local-AI-IDE/releases/tag/v9.9.9",
+        },
+    )
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        as_res = requests.post(f"{base}/api/freellmapi/upstream", json={"action": "set_autostart", "enabled": True}, timeout=5).json()
+        assert as_res["ok"] is True and as_res["auto_start_upstream"] is True
+        assert as_res["upstream"]["auto_start_upstream"] is True
+
+        upd = requests.get(f"{base}/api/update/check?force=1", timeout=5).json()
+        assert upd["ok"] is True and upd["available"] is True and upd["latest"] == "9.9.9"
+    finally:
+        srv.shutdown()
+        srv.server_close()

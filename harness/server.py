@@ -35,11 +35,20 @@ from . import files as files_mod
 from . import local_sync as local_sync_mod
 
 
+_OBSCURA_CACHE = {"key": None, "at": 0.0, "val": None}
+
+
 def _obscura_status_safe(cfg):
+    key = (cfg.get("obscura_path", ""), cfg.get("obscura_cdp", "")) if isinstance(cfg, dict) else ("", "")
+    now = time.time()
+    if _OBSCURA_CACHE["val"] is not None and _OBSCURA_CACHE["key"] == key and (now - _OBSCURA_CACHE["at"]) < 15.0:
+        return dict(_OBSCURA_CACHE["val"])
     try:
-        return obscura_mod.status(cfg)
+        val = obscura_mod.status(cfg)
     except Exception:
-        return {"available": False, "installed": False, "running": False, "exe": "", "cdp_url": "http://127.0.0.1:9223"}
+        val = {"available": False, "installed": False, "running": False, "exe": "", "cdp_url": "http://127.0.0.1:9223"}
+    _OBSCURA_CACHE.update({"key": key, "at": now, "val": dict(val)})
+    return val
 from .agent import Agent, Bridge
 from .config import (DATA_DIR, ROOT, LOCK as CONFIG_LOCK, load, save, _merge,
                      config_path, data_dir,
@@ -674,6 +683,11 @@ class Handler(BaseHTTPRequestHandler):
                     fl_pool = fmod._load_pool()
                     fl_entries = fmod._collect_entries(cfg)
                     fl_usage = fl_pool.get("usage") or {}
+                    fl_tov = (
+                        (ps.get("freellmapi") or {}).get("token_overview")
+                        if isinstance(ps, dict) and isinstance(ps.get("freellmapi"), dict)
+                        else None
+                    ) or fmod._compute_token_overview(cfg, gw_info={"alive": False}, entries=fl_entries, usage_obj=fl_usage)
                     freellm_summary = {
                         "enabled": True,
                         "keys_count": len(fl_entries),
@@ -682,7 +696,7 @@ class Handler(BaseHTTPRequestHandler):
                         "last_route": fmod.get_last_route(),
                         "usage": fl_usage,
                         "usage_by_model": fmod._usage_by_model_rows(fl_usage),
-                        "token_overview": fmod._compute_token_overview(cfg, entries=fl_entries, usage_obj=fl_usage, use_cache=True),
+                        "token_overview": fl_tov,
                         "local_key_sync": (not tunneled and self.client_address[0] in ("127.0.0.1", "::1") and local_sync_mod.is_enabled(cfg)),
                     }
                 except Exception:
@@ -1398,7 +1412,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             act = str(body.get("action") or "check").strip().lower()
             res = mod.upstream_gateway_action(act, args=body, cfg=load())
-            if res.get("ok") and act in ("start", "stop", "sync_key", "set_prefer"):
+            if res.get("ok") and act in ("start", "stop", "install_and_start", "sync_key", "set_prefer", "set_autostart"):
                 with _PROBE["lock"]:
                     _PROBE["at"] = 0.0
             _json_response(self, res, 200 if res.get("ok") else 400)
@@ -2995,6 +3009,16 @@ def serve(cfg):
                 remote.autostart()
             except Exception as exc:
                 print("  remote autostart: %s" % exc)
+            try:
+                fmod = _freellmapi_module()
+                if fmod is not None and hasattr(fmod, "autostart_upstream_if_enabled"):
+                    threading.Thread(
+                        target=fmod.autostart_upstream_if_enabled,
+                        args=(current,),
+                        daemon=True,
+                    ).start()
+            except Exception:
+                pass
             try:
                 dashboard_mod.start()
                 scheduler_mod.start()

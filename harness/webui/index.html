@@ -93,6 +93,7 @@
         <option value="voice">🎙️ Голосовой собеседник</option>
       </select>
       <button id="voiceCallBtn" class="ghost small-btn call-open-btn" type="button" title="Голосовой созвон (XTTS v2)">📞 Созвон</button>
+      <a id="updateBadgeLink" class="update-pill" href="https://github.com/lenovolquser15-ai/Local-AI-IDE/releases" target="_blank" rel="noopener" title="Доступна новая версия LocalHarness на GitHub" hidden>⬆️ Обновление</a>
       <button id="themeToggleBtn" class="icon theme-toggle" type="button" title="Переключить тему (Тёмная / Светлая)" aria-label="Переключить тему">☀️</button>
       <button id="headUnloadBtn" class="ghost small-btn" title="Выгрузить модель из памяти LM Studio" hidden>⏏ Выгрузить</button>
       <button id="quietModePill" class="gpu-pill quiet-pill small-btn" type="button" title="Тихий фоновый режим: медленнее, но ПК не греется (авто-контроль температуры)">
@@ -501,6 +502,34 @@
           </div>
         </div>
 
+        <div id="flOnboardCard" class="settings-block fl-panel fl-onboard" hidden>
+          <div class="fl-panel-head">
+            <div>
+              <div class="plate-title">🚀 Быстрый старт за 30 секунд (бесплатно)</div>
+              <div class="page-sub">Выберите удобный способ — агент LocalHarness сразу заработает с бесплатными моделями и инструментами ПК.</div>
+            </div>
+          </div>
+          <div class="fl-onboard-grid">
+            <div class="fl-onboard-opt">
+              <div class="fl-onboard-title">Вариант А · Без Node.js (встроенный роутер)</div>
+              <div class="page-sub">Получите 1 бесплатный API-ключ без карты и вставьте его ниже — провайдер определится сам.</div>
+              <div class="mm-free-keyrow">
+                <a class="mm-free-link" href="https://console.groq.com/keys" target="_blank" rel="noopener">Groq (~6M/мес) ↗</a>
+                <a class="mm-free-link" href="https://cloud.cerebras.ai/" target="_blank" rel="noopener">Cerebras (~30M/мес) ↗</a>
+                <a class="mm-free-link" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Gemini ↗</a>
+                <button id="flOnboardFocusKeyBtn" class="primary small-btn" type="button">🔑 Вставить ключ</button>
+              </div>
+            </div>
+            <div class="fl-onboard-opt">
+              <div class="fl-onboard-title">Вариант Б · Оригинальный шлюз :3001</div>
+              <div class="page-sub">Устанавливает и запускает <code>tashfeenahmed/freellmapi</code> локально с дашбордом и бесплатными пулами из коробки.</div>
+              <div class="mm-free-keyrow">
+                <button id="flOnboardUpBtn" class="ghost small-btn" type="button">⬇️ Установить и запустить :3001</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <div id="flUpstreamPanel" class="settings-block fl-panel fl-upstream-panel">
           <div class="fl-panel-head">
             <div>
@@ -511,12 +540,13 @@
             <span id="flUpstreamPill" class="mm-state-pill">проверка…</span>
           </div>
           <div class="mm-free-keyrow">
-            <button id="flUpInstallBtn" class="ghost small-btn" type="button" hidden>⬇️ Установить :3001</button>
+            <button id="flUpInstallBtn" class="primary small-btn" type="button" hidden>⬇️ Установить и запустить :3001</button>
             <button id="flUpStartBtn" class="primary small-btn" type="button">▶ Запустить :3001</button>
             <button id="flUpStopBtn" class="ghost small-btn" type="button" hidden>⏹ Остановить :3001</button>
             <a id="flUpOpenLink" class="ghost small-btn" href="http://127.0.0.1:3001" target="_blank" rel="noopener">🌐 Открыть панель :3001</a>
             <button id="flUpSyncKeyBtn" class="ghost small-btn" type="button">🔑 Забрать ключ freellmapi-…</button>
-            <label class="check-pill"><input id="flUpPreferChk" type="checkbox" checked><span>Предпочитать :3001 при работе</span></label>
+            <label class="check-pill"><input id="flUpPreferChk" type="checkbox" checked><span>Предпочитать :3001</span></label>
+            <label class="check-pill"><input id="flUpAutostartChk" type="checkbox"><span>Автозапуск :3001</span></label>
           </div>
         </div>
 
@@ -602,24 +632,6 @@
           <div class="fl-models-grid" id="flPageModels"></div>
         </div>
 
-        <div id="flLocalSyncPanel" class="settings-block fl-panel fl-local-sync" hidden>
-          <div class="fl-panel-head">
-            <div>
-              <div class="plate-title">⚡ Локальный 1-клик мастер ключей (только у вас)</div>
-              <div class="page-sub">Быстрое заполнение из вашей локальной папки/шлюза, плюс открытие недостающих провайдеров в вашем браузере (вы сами входите/проходите капчу на 1 аккаунт, копируете ключ — и он подхватывается по <code>Ctrl+C</code>).</div>
-            </div>
-            <span class="grow"></span>
-            <button id="flLocalSyncBtn" class="primary small-btn" type="button">⚡ Заполнить ключи (1 клик)</button>
-          </div>
-          <div id="flLocalProvChecks" class="fl-local-checks"></div>
-          <div class="mm-free-keyrow">
-            <button id="flLocalOpenSelectedBtn" class="ghost small-btn" type="button">🌐 Открыть выбранные в браузере (1 акк)</button>
-            <button id="flLocalClipOnceBtn" class="ghost small-btn" type="button">📋 Подхватить ключ из буфера</button>
-            <label class="check-pill"><input id="flLocalClipWatch" type="checkbox"><span>Автозахват ключей при Ctrl+C</span></label>
-            <span id="flLocalSyncNote" class="page-sub"></span>
-          </div>
-        </div>
-
         <div class="fl-grid-two">
           <div class="settings-block fl-panel">
             <div class="plate-title">🔑 API-ключи и быстрый импорт из коробки</div>
@@ -642,8 +654,9 @@
             <div class="mm-free-keyrow">
               <input id="flPageKeyInput" class="field grow" type="password" placeholder="Вставьте API-ключ…" autocomplete="off">
               <button id="flPageKeySaveBtn" class="primary small-btn" type="button">Добавить</button>
-              <button id="flPageKeyTestBtn" class="ghost small-btn" type="button">Тест всех</button>
+              <button id="flPageKeyTestBtn" class="ghost small-btn" type="button">🧪 Проверить ключи</button>
             </div>
+            <div id="flKeyTestSummary" class="page-sub" hidden></div>
             <details class="fl-env-details">
               <summary>📥 Пакетный импорт ключей (вставьте содержимое .env или несколько ключей)</summary>
               <textarea id="flBatchEnvInput" class="settings-text fl-env-box" rows="4" placeholder="GROQ_API_KEY=gsk_...&#10;GEMINI_API_KEY=AIza...&#10;OPENROUTER_API_KEY=sk-or-..."></textarea>

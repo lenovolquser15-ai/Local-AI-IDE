@@ -19,10 +19,14 @@ import signal
 import subprocess
 import threading
 import time
+import urllib.parse
 import webbrowser
 
 from harness import config as config_mod
+from harness import dnsfix
 from harness import netio
+
+_ORIG_NETIO_REQUEST = netio.request
 
 NAME = "freellmapi"
 AUTHOR = "LocalHarness Core Team"
@@ -38,6 +42,7 @@ SETTINGS = [
     {"key": "gateway_url", "label": "URL внешнего шлюза FreeLLMAPI (если запущен Node/Docker)", "type": "string", "default": "http://127.0.0.1:3001/v1"},
     {"key": "gateway_api_key", "label": "Единый ключ FreeLLMAPI (если используется внешний шлюз)", "type": "password", "default": ""},
     {"key": "prefer_upstream_gateway", "label": "Предпочитать локальный шлюз :3001 (tashfeenahmed/freellmapi), когда он готов", "type": "bool", "default": True},
+    {"key": "auto_start_upstream", "label": "Автозапуск оригинального шлюза :3001 вместе с LocalHarness", "type": "bool", "default": False},
     {"key": "proxy_port", "label": "Порт отдельного локального прокси-шлюза", "type": "number", "default": 3001},
     {"key": "default_strategy", "label": "Стратегия по умолчанию (auto | auto:coder | auto:smart | auto:fast | auto:balanced)", "type": "string", "default": "auto"},
     {"key": "auto_start_proxy", "label": "Автозапуск встроенного прокси при старте", "type": "bool", "default": True},
@@ -954,6 +959,9 @@ def _probe_upstream_health(root_url, api_key="", timeout=1.2):
             if isinstance(payload, dict) and payload.get("status") == "ok":
                 result["alive"] = True
                 result["version"] = str(payload.get("version") or "")
+    except OSError:
+        # Port is closed / unreachable — do not repeat connect retries on /api/ping and /v1/models
+        return result
     except Exception:
         pass
     if not result["alive"]:
@@ -963,6 +971,8 @@ def _probe_upstream_health(root_url, api_key="", timeout=1.2):
                 payload = json.loads(pg.get("text") or "{}")
                 if isinstance(payload, dict) and payload.get("status") == "ok":
                     result["alive"] = True
+        except OSError:
+            return result
         except Exception:
             pass
     if result["alive"]:
@@ -999,7 +1009,7 @@ def _detect_upstream_gateway(cfg=None, use_cache=False):
         cached = _UPSTREAM_GW_CACHE.get(cache_key)
         if cached and (now - cached.get("at", 0)) < 8.0:
             return dict(cached["data"])
-    candidates = [gw_url, "http://127.0.0.1:3001/v1", "http://127.0.0.1:31415/v1"]
+    candidates = [gw_url] if use_cache else [gw_url, "http://127.0.0.1:3001/v1", "http://127.0.0.1:31415/v1"]
     seen = set()
     for url in candidates:
         norm = url.rstrip("/")
@@ -1009,7 +1019,7 @@ def _detect_upstream_gateway(cfg=None, use_cache=False):
         if _PROXY_STATE.get("server") and f":{_PROXY_STATE['port']}" in norm:
             continue
         root = _upstream_root_from_url(norm)
-        probe = _probe_upstream_health(root, api_key=gw_key, timeout=0.8 if use_cache else 1.2)
+        probe = _probe_upstream_health(root, api_key=gw_key, timeout=0.35 if use_cache else 1.2)
         if probe["alive"]:
             _UPSTREAM_GW_CACHE[cache_key] = {"at": now, "data": probe}
             return probe
@@ -1130,7 +1140,150 @@ def _call_openai_compat(base_url, api_key, payload, extra_headers=None, timeout=
         parsed = json.loads(text)
     except ValueError as exc:
         return {"ok": False, "status": status, "error": f"invalid JSON from upstream: {exc}"}
-    return {"ok": True, "status": status, "data": parsed}
+    return {"ok": True, "status": status, "streamed": False, "data": parsed}
+
+
+def _call_openai_compat_stream(base_url, api_key, payload, on_delta=None, extra_headers=None, timeout=90.0):
+    """Stream OpenAI-compatible SSE chunks in real time; falls back cleanly to non-streaming when mocked or JSON."""
+    if on_delta is None or netio.request is not _ORIG_NETIO_REQUEST:
+        return _call_openai_compat(base_url, api_key, payload, extra_headers=extra_headers, timeout=timeout)
+
+    url = base_url.rstrip("/") + "/chat/completions"
+    parsed_u = urllib.parse.urlsplit(url)
+    path = parsed_u.path or "/"
+    if parsed_u.query:
+        path += "?" + parsed_u.query
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream, application/json",
+        "User-Agent": "LocalHarness-FreeLLMAPI/1.2",
+        "Connection": "close",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    if extra_headers:
+        headers.update(extra_headers)
+    req_payload = dict(payload)
+    req_payload["stream"] = True
+    body = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
+
+    conn = None
+    emitted_any = False
+    try:
+        conn = dnsfix.connection_for(url, timeout=timeout)
+        conn.request("POST", path, body=body, headers=headers)
+        resp = conn.getresponse()
+        status = int(resp.status or 0)
+        ctype = str(resp.getheader("Content-Type") or "").lower()
+        if status >= 400:
+            raw_err = resp.read(65536).decode("utf-8", "replace")
+            return {"ok": False, "status": status, "error": raw_err[:500]}
+        if "event-stream" not in ctype:
+            raw_json = resp.read(4_000_000).decode("utf-8", "replace")
+            try:
+                parsed = json.loads(raw_json)
+            except ValueError as exc:
+                return {"ok": False, "status": status, "error": f"invalid JSON from upstream: {exc}"}
+            return {"ok": True, "status": status, "streamed": False, "data": parsed}
+
+        content_parts = []
+        reason_parts = []
+        tool_buffers = {}
+        usage = {}
+        model_id = str(req_payload.get("model") or "")
+        finish_reason = ""
+        resp_id = ""
+
+        while True:
+            raw_line = resp.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", "replace").strip()
+            if not line or not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data_str)
+            except ValueError:
+                continue
+            if not isinstance(chunk, dict):
+                continue
+            if chunk.get("id") and not resp_id:
+                resp_id = str(chunk["id"])
+            if chunk.get("model"):
+                model_id = str(chunk["model"])
+            if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+                usage.update(chunk["usage"])
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            ch0 = choices[0] if isinstance(choices[0], dict) else {}
+            if ch0.get("finish_reason"):
+                finish_reason = str(ch0["finish_reason"])
+            delta = ch0.get("delta") or {}
+            if not isinstance(delta, dict):
+                continue
+            piece = delta.get("content") or ""
+            r_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
+            if piece:
+                content_parts.append(piece)
+            if r_piece:
+                reason_parts.append(r_piece)
+            for tc in delta.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                idx_tc = int(tc.get("index", 0))
+                buf = tool_buffers.setdefault(idx_tc, {
+                    "id": tc.get("id") or f"call_{idx_tc}",
+                    "type": "function",
+                    "function": {"name": "", "arguments": ""},
+                })
+                if tc.get("id"):
+                    buf["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    buf["function"]["name"] += str(fn["name"])
+                if fn.get("arguments"):
+                    buf["function"]["arguments"] += str(fn["arguments"])
+            if piece or r_piece or usage:
+                emitted_any = True
+                try:
+                    on_delta({"content": piece, "reasoning": r_piece, "usage": usage})
+                except Exception:
+                    pass
+
+        msg_out = {
+            "role": "assistant",
+            "content": "".join(content_parts),
+        }
+        if reason_parts:
+            msg_out["reasoning_content"] = "".join(reason_parts)
+        if tool_buffers:
+            msg_out["tool_calls"] = [tool_buffers[k] for k in sorted(tool_buffers)]
+        assembled = {
+            "id": resp_id or f"chatcmpl-stream-{int(time.time())}",
+            "object": "chat.completion",
+            "model": model_id,
+            "choices": [{
+                "index": 0,
+                "message": msg_out,
+                "finish_reason": finish_reason or "stop",
+            }],
+            "usage": usage,
+        }
+        return {"ok": True, "status": status, "streamed": emitted_any, "data": assembled}
+    except Exception as exc:
+        if emitted_any:
+            return {"ok": False, "status": 0, "partial_stream": True, "error": f"{type(exc).__name__}: {exc}"}
+        return {"ok": False, "status": 0, "error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _is_tools_error(status, err_text):
@@ -1140,7 +1293,7 @@ def _is_tools_error(status, err_text):
     return any(w in low for w in ("tool", "function", "tool_choice", "tool use", "not support"))
 
 
-def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", try_gateway=True):
+def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", try_gateway=True, on_delta=None):
     """Execute an OpenAI-compatible chat completion with smart rotation, any-model support & 429 failover."""
     global _ROTATE_COUNTER
     req_model = str(payload.get("model") or "").strip()
@@ -1184,7 +1337,11 @@ def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", tr
         gw_payload["stream"] = False
         gw_payload.pop("stream_options", None)
         t_gw = time.time()
-        res = _call_openai_compat(gw["url"], gw.get("api_key") or "freellmapi", gw_payload)
+        res = (
+            _call_openai_compat_stream(gw["url"], gw.get("api_key") or "freellmapi", gw_payload, on_delta=on_delta)
+            if on_delta is not None
+            else _call_openai_compat(gw["url"], gw.get("api_key") or "freellmapi", gw_payload)
+        )
         gw_lat = max(1, int((time.time() - t_gw) * 1000))
         if res.get("ok"):
             data = res["data"]
@@ -1211,7 +1368,7 @@ def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", tr
             with _LOCK:
                 _LAST_ROUTE.clear()
                 _LAST_ROUTE.update(route_info)
-            return {"ok": True, **route_info, "model_used": m_used, "data": data}
+            return {"ok": True, **route_info, "model_used": m_used, "streamed": bool(res.get("streamed")), "data": data}
         gw_status = int(res.get("status") or 0)
         gw_err_txt = str(res.get("error") or "unknown error")
         _record_error("freellmapi_gateway", model_used=gw_payload["model"])
@@ -1264,11 +1421,21 @@ def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", tr
         up_payload.pop("stream_options", None)
 
         t0 = time.time()
-        res = _call_openai_compat(
-            entry["base_url"],
-            entry["api_key"],
-            up_payload,
-            extra_headers=entry.get("extra_headers"),
+        res = (
+            _call_openai_compat_stream(
+                entry["base_url"],
+                entry["api_key"],
+                up_payload,
+                on_delta=on_delta,
+                extra_headers=entry.get("extra_headers"),
+            )
+            if on_delta is not None
+            else _call_openai_compat(
+                entry["base_url"],
+                entry["api_key"],
+                up_payload,
+                extra_headers=entry.get("extra_headers"),
+            )
         )
         lat_ms = max(1, int((time.time() - t0) * 1000))
         if res.get("ok"):
@@ -1301,6 +1468,7 @@ def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", tr
                 **route_info,
                 "model_used": actual_model,
                 "failover_attempts": idx,
+                "streamed": bool(res.get("streamed")),
                 "data": data,
             }
 
@@ -1754,18 +1922,28 @@ def _tool_keys(cfg, args):
         entries = _collect_entries(cfg, provider_filter=args.get("provider") or "")
         if not entries:
             return {"ok": False, "error": "Нет ключей для проверки"}
-        results = []
-        for e in entries:
-            probe = _probe_gateway(e["base_url"], api_key=e["api_key"], timeout=8.0)
-            results.append({
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _test_one(e):
+            t0 = time.time()
+            probe = _probe_gateway(e["base_url"], api_key=e["api_key"], timeout=6.0)
+            lat_ms = max(1, int((time.time() - t0) * 1000))
+            return {
                 "id": e["id"],
                 "provider": e["provider"],
+                "name": e["provider_name"],
                 "masked_key": e["masked_key"],
-                "alive": probe["alive"],
+                "alive": bool(probe.get("alive")),
+                "status": int(probe.get("status") or 0),
+                "latency_ms": lat_ms,
                 "models_found": len(probe.get("models") or []),
                 "sample_models": (probe.get("models") or [])[:5],
-            })
-        return {"ok": True, "tested": len(results), "results": results}
+            }
+
+        with ThreadPoolExecutor(max_workers=min(8, len(entries))) as ex:
+            results = list(ex.map(_test_one, entries))
+        alive_cnt = sum(1 for r in results if r["alive"])
+        return {"ok": True, "tested": len(results), "alive_count": alive_cnt, "results": results}
 
     return {"ok": False, "error": f"Неизвестное action='{action}'. Используй list | add | remove | test"}
 
@@ -1926,6 +2104,7 @@ def _upstream_gateway_summary(cfg=None, gw=None):
         "api_key_masked": gw_info.get("api_key_masked") or "",
         "models_count": len(gw_info.get("models") or []),
         "prefer_upstream_gateway": bool(ps.get("prefer_upstream_gateway", True)),
+        "auto_start_upstream": bool(ps.get("auto_start_upstream", False)),
         "gateway": {k: v for k, v in gw_info.items() if k != "api_key"},
     }
 
@@ -2152,6 +2331,12 @@ def upstream_gateway_action(action, args=None, cfg=None):
             "note": "Узел :3001 остановлен." if stopped else "Управляемый процесс не был запущен (если сервер запущен отдельно в терминале, закройте его там).",
         }
 
+    if act == "install_and_start":
+        inst = upstream_gateway_action("install", args=args, cfg=cfg)
+        if not inst.get("ok"):
+            return inst
+        return upstream_gateway_action("start", args=args, cfg=config_mod.load())
+
     if act == "set_prefer":
         prefer = bool(args.get("prefer", True))
         with config_mod.LOCK:
@@ -2164,7 +2349,30 @@ def upstream_gateway_action(action, args=None, cfg=None):
             config_mod.save(cur)
         return {"ok": True, "prefer_upstream_gateway": prefer, "upstream": _upstream_gateway_summary(config_mod.load())}
 
-    return {"ok": False, "error": f"Неизвестное action='{act}'. Используй check | install | start | stop | sync_key | open_ui | set_prefer"}
+    if act == "set_autostart":
+        enabled = bool(args.get("enabled", False))
+        with config_mod.LOCK:
+            cur = config_mod.load()
+            p_all = dict(cur.get("plugin_settings") or {})
+            f_set = dict(p_all.get(NAME) or {})
+            f_set["auto_start_upstream"] = enabled
+            p_all[NAME] = f_set
+            cur["plugin_settings"] = p_all
+            config_mod.save(cur)
+        return {"ok": True, "auto_start_upstream": enabled, "upstream": _upstream_gateway_summary(config_mod.load())}
+
+    return {"ok": False, "error": f"Неизвестное action='{act}'. Используй check | install | start | install_and_start | stop | sync_key | open_ui | set_prefer | set_autostart"}
+
+
+def autostart_upstream_if_enabled(cfg=None):
+    """Optionally auto-start installed :3001 gateway when LocalHarness server boots."""
+    ps = _plugin_settings(cfg)
+    if not ps.get("auto_start_upstream"):
+        return {"ok": True, "skipped": True}
+    target_dir = _upstream_dir()
+    if not os.path.isfile(os.path.join(target_dir, "server", "dist", "index.js")):
+        return {"ok": False, "skipped": True, "reason": "not_built"}
+    return upstream_gateway_action("start", cfg=cfg)
 
 
 def _tool_setup(cfg, args):
