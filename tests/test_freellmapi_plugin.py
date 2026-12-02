@@ -46,6 +46,7 @@ def isolated_freellmapi_env(tmp_path, monkeypatch):
         mod._MODEL_DISCOVER.clear()
         mod._LAST_ROUTE.clear()
         mod._UPSTREAM_QUOTA_CACHE.clear()
+        mod._UPSTREAM_GW_CACHE.clear()
         mod._ROTATE_COUNTER = 0
         mod._stop_builtin_proxy()
     return {"root": tmp_path, "data_dir": data_dir, "cfg": cfg, "mod": mod}
@@ -675,3 +676,75 @@ def test_freellmapi_token_overview_budget_vs_used(isolated_freellmapi_env, monke
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_freellmapi_gateway_bugfixes_prefix_raw_model_and_network_failover(isolated_freellmapi_env, monkeypatch):
+    """Verify gateway raw_model, freellmapi_gateway/ prefix stripping, network exception failover, and direct pool routing."""
+    mod = isolated_freellmapi_env["mod"]
+    cfg = isolated_freellmapi_env["cfg"]
+    cfg.setdefault("plugin_settings", {}).setdefault("freellmapi", {})["gateway_api_key"] = "freellmapi-test-key"
+    config_mod.save(cfg)
+
+    sent_gw_models = []
+    mode = {"gw": "ok"}
+
+    def fake_req(method, url, headers=None, data=None, timeout=30.0, max_bytes=1024):
+        if url == "http://127.0.0.1:3001/livez":
+            return {"status": 200, "text": json.dumps({"status": "ok", "version": "0.4.1"}), "body": b""}
+        if url == "http://127.0.0.1:3001/readyz":
+            return {"status": 200, "text": json.dumps({"status": "ok", "ready_upstreams": 1}), "body": b""}
+        if url == "http://127.0.0.1:3001/v1/models":
+            return {"status": 200, "text": json.dumps({"data": [{"id": "Qwen3.6-27B"}]}), "body": b""}
+        if url == "http://127.0.0.1:3001/v1/chat/completions":
+            pl = json.loads(data.decode("utf-8"))
+            sent_gw_models.append(pl.get("model"))
+            if mode["gw"] == "timeout":
+                raise TimeoutError("gateway timed out")
+            if mode["gw"] == "no_tools":
+                return {"status": 400, "text": '{"error":"tool use not supported"}', "body": b""}
+            return {
+                "status": 200,
+                "text": json.dumps({
+                    "model": pl.get("model"),
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                    "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
+                }),
+                "body": b"",
+            }
+        if url == "https://api.groq.com/openai/v1/chat/completions":
+            return {
+                "status": 200,
+                "text": json.dumps({
+                    "model": "llama-3.3-70b-versatile",
+                    "choices": [{"message": {"role": "assistant", "content": "groq-ok"}}],
+                    "usage": {"prompt_tokens": 2, "completion_tokens": 2, "total_tokens": 4},
+                }),
+                "body": b"",
+            }
+        return {"status": 404, "text": "", "body": b""}
+
+    monkeypatch.setattr(netio, "request", fake_req)
+
+    # 1. Selecting 'freellmapi_gateway/Qwen3.6-27B' strips prefix & records raw_model
+    r1 = mod._route_chat_completion(cfg, {"model": "freellmapi_gateway/Qwen3.6-27B", "messages": [{"role": "user", "content": "hi"}]})
+    assert r1["ok"] is True
+    assert sent_gw_models[-1] == "Qwen3.6-27B"
+    assert r1["raw_model"] == "Qwen3.6-27B"
+    assert mod.get_last_route()["raw_model"] == "Qwen3.6-27B"
+
+    # 2. When no pool keys exist and :3001 rejects native tools, preserve tools_unsupported instead of 'no_keys'
+    mode["gw"] = "no_tools"
+    r2 = mod._route_chat_completion(cfg, {"model": "Qwen3.6-27B", "tools": [{"type": "function"}], "messages": [{"role": "user", "content": "hi"}]})
+    assert r2["ok"] is False and r2.get("tools_unsupported") is True and not r2.get("no_keys")
+
+    # 3. Network exception (TimeoutError) on :3001 falls over cleanly to builtin pool without crashing
+    plugins.call("freellmapi_keys", cfg, {"action": "add", "provider": "groq", "api_key": "gsk_failover_net_12345"})
+    mode["gw"] = "timeout"
+    r3 = mod._route_chat_completion(cfg, {"model": "auto", "messages": [{"role": "user", "content": "hi"}]})
+    assert r3["ok"] is True and r3["routed_via"] == "builtin_pool" and r3["provider"] == "groq"
+
+    # 4. Explicit direct pool provider model not in :3001 catalog routes directly to pool
+    mode["gw"] = "ok"
+    before = len(sent_gw_models)
+    r4 = mod._route_chat_completion(cfg, {"model": "groq/llama-3.3-70b-versatile", "messages": [{"role": "user", "content": "hi"}]})
+    assert r4["ok"] is True and r4["routed_via"] == "builtin_pool" and len(sent_gw_models) == before

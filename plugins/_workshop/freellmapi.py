@@ -231,6 +231,7 @@ _LAST_ROUTE = {}      # latest successful route metadata
 _PROXY_STATE = {"server": None, "thread": None, "port": 0, "started_at": 0.0}
 _UPSTREAM_PROC = {"proc": None, "cwd": "", "port": 3001}
 _UPSTREAM_QUOTA_CACHE = {}  # root_url -> {"at": ts, "data": {...}}
+_UPSTREAM_GW_CACHE = {}     # (gw_url, gw_key) -> {"at": ts, "data": {...}}
 
 
 def _plugin_settings(cfg=None):
@@ -440,6 +441,7 @@ def _record_error(provider_id, model_used=""):
 
 def _reset_usage():
     _UPSTREAM_QUOTA_CACHE.clear()
+    _UPSTREAM_GW_CACHE.clear()
     with _LOCK:
         pool = _load_pool()
         pool["usage"] = {
@@ -859,14 +861,14 @@ def _fetch_upstream_token_overview(root_url, force=False, timeout=1.5):
     return result
 
 
-def _compute_token_overview(cfg=None, gw_info=None, entries=None, usage_obj=None):
+def _compute_token_overview(cfg=None, gw_info=None, entries=None, usage_obj=None, use_cache=False):
     """Aggregate total available/budget tokens vs consumed tokens across pool + :3001 gateway."""
     if entries is None:
         entries = _collect_entries(cfg)
     if usage_obj is None:
         usage_obj = (_load_pool().get("usage") or {})
     if gw_info is None:
-        gw_info = _detect_upstream_gateway(cfg)
+        gw_info = _detect_upstream_gateway(cfg, use_cache=use_cache)
 
     used_tokens = int(usage_obj.get("total_tokens") or 0)
     prompt_tokens = int(usage_obj.get("prompt_tokens") or 0)
@@ -987,10 +989,16 @@ def _probe_upstream_health(root_url, api_key="", timeout=1.2):
     return result
 
 
-def _detect_upstream_gateway(cfg=None):
+def _detect_upstream_gateway(cfg=None, use_cache=False):
     ps = _plugin_settings(cfg)
     gw_url = str(ps.get("gateway_url") or "http://127.0.0.1:3001/v1").strip()
     gw_key = str(ps.get("gateway_api_key") or os.environ.get("FREELLMAPI_KEY") or "").strip()
+    cache_key = (gw_url, gw_key)
+    now = time.time()
+    if use_cache:
+        cached = _UPSTREAM_GW_CACHE.get(cache_key)
+        if cached and (now - cached.get("at", 0)) < 8.0:
+            return dict(cached["data"])
     candidates = [gw_url, "http://127.0.0.1:3001/v1", "http://127.0.0.1:31415/v1"]
     seen = set()
     for url in candidates:
@@ -1001,11 +1009,12 @@ def _detect_upstream_gateway(cfg=None):
         if _PROXY_STATE.get("server") and f":{_PROXY_STATE['port']}" in norm:
             continue
         root = _upstream_root_from_url(norm)
-        probe = _probe_upstream_health(root, api_key=gw_key, timeout=1.2)
+        probe = _probe_upstream_health(root, api_key=gw_key, timeout=0.8 if use_cache else 1.2)
         if probe["alive"]:
+            _UPSTREAM_GW_CACHE[cache_key] = {"at": now, "data": probe}
             return probe
     root = _upstream_root_from_url(gw_url or "http://127.0.0.1:3001")
-    return {
+    miss = {
         "alive": False,
         "ready": False,
         "ready_upstreams": 0,
@@ -1018,6 +1027,8 @@ def _detect_upstream_gateway(cfg=None):
         "api_key_set": bool(gw_key),
         "api_key_masked": _mask_key(gw_key) if gw_key else "",
     }
+    _UPSTREAM_GW_CACHE[cache_key] = {"at": now, "data": miss}
+    return miss
 
 
 def _infer_provider_for_model(model_str, entries=None):
@@ -1107,7 +1118,10 @@ def _call_openai_compat(base_url, api_key, payload, extra_headers=None, timeout=
     if extra_headers:
         headers.update(extra_headers)
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    res = netio.request("POST", url, headers=headers, data=body, timeout=timeout, max_bytes=4_000_000)
+    try:
+        res = netio.request("POST", url, headers=headers, data=body, timeout=timeout, max_bytes=4_000_000)
+    except Exception as exc:
+        return {"ok": False, "status": 0, "error": f"{type(exc).__name__}: {exc}"}
     status = int(res.get("status") or 0)
     text = res.get("text") or ""
     if status >= 400:
@@ -1143,14 +1157,30 @@ def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", tr
             gw["api_key_set"] = True
             gw["api_key_masked"] = synced["masked_key"]
     prefer_gw = bool(ps.get("prefer_upstream_gateway", True))
+    gw_model_req = req_model[len("freellmapi_gateway/"):] if req_model.lower().startswith("freellmapi_gateway/") else req_model
+    req_pref_for_gw = req_model.split("/", 1)[0].lower() if "/" in req_model else ""
+    direct_pool_target = (
+        not is_auto
+        and not req_model.lower().startswith("freellmapi_gateway/")
+        and req_pref_for_gw
+        and any(e["provider"] == req_pref_for_gw for e in entries)
+        and req_model not in set(gw.get("models") or [])
+    )
     use_gw = gw.get("alive") and (
         strategy == "local_gateway"
         or not entries
-        or (prefer_gw and not provider_filter and bool(gw.get("api_key")) and bool(gw.get("ready")))
+        or (
+            prefer_gw
+            and not provider_filter
+            and not direct_pool_target
+            and bool(gw.get("api_key"))
+            and bool(gw.get("ready"))
+        )
     )
+    gw_error = None
     if use_gw:
         gw_payload = dict(payload)
-        gw_payload["model"] = req_model or (ps.get("default_strategy") or "auto")
+        gw_payload["model"] = gw_model_req or (ps.get("default_strategy") or "auto")
         gw_payload["stream"] = False
         gw_payload.pop("stream_options", None)
         t_gw = time.time()
@@ -1160,6 +1190,7 @@ def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", tr
             data = res["data"]
             usage = data.get("usage") or {}
             m_used = data.get("model") or gw_payload["model"]
+            _UPSTREAM_QUOTA_CACHE.clear()
             _record_usage(
                 "freellmapi_gateway",
                 usage.get("prompt_tokens", 0),
@@ -1173,6 +1204,7 @@ def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", tr
                 "provider": "freellmapi_gateway",
                 "provider_name": "FreeLLMAPI Gateway",
                 "model": m_used,
+                "raw_model": m_used,
                 "strategy": eff_tier if is_auto else "explicit",
                 "failovers": 0,
             }
@@ -1180,10 +1212,20 @@ def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", tr
                 _LAST_ROUTE.clear()
                 _LAST_ROUTE.update(route_info)
             return {"ok": True, **route_info, "model_used": m_used, "data": data}
-        if strategy == "local_gateway":
-            return {"ok": False, "error": f"Upstream FreeLLMAPI HTTP {res.get('status')}: {res.get('error')}"}
+        gw_status = int(res.get("status") or 0)
+        gw_err_txt = str(res.get("error") or "unknown error")
+        _record_error("freellmapi_gateway", model_used=gw_payload["model"])
+        gw_error = {
+            "ok": False,
+            "tools_unsupported": bool(payload.get("tools") and _is_tools_error(gw_status, gw_err_txt)),
+            "error": f"Upstream FreeLLMAPI HTTP {gw_status}: {gw_err_txt}",
+        }
+        if strategy == "local_gateway" or (gw_error["tools_unsupported"] and not entries):
+            return gw_error
 
     if not entries:
+        if gw_error is not None:
+            return gw_error
         return {
             "ok": False,
             "no_keys": True,
@@ -1192,6 +1234,9 @@ def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", tr
                 "Открой меню FreeLLMAPI (или вкладку «⚡ FreeLLMAPI») и добавь бесплатный ключ Groq, Cerebras, Gemini, OpenRouter или Mistral."
             ),
         }
+
+    if req_model.lower().startswith("freellmapi_gateway/"):
+        req_model = gw_model_req
 
     now = time.time()
     with _LOCK:
@@ -1910,6 +1955,7 @@ def upstream_gateway_action(action, args=None, cfg=None):
 
     if act == "sync_key":
         _UPSTREAM_QUOTA_CACHE.clear()
+        _UPSTREAM_GW_CACHE.clear()
         res = _sync_upstream_unified_key(cfg, root_url=str(args.get("url") or ""))
         if not res.get("ok"):
             return res
@@ -1974,6 +2020,8 @@ def upstream_gateway_action(action, args=None, cfg=None):
         }
 
     if act == "start":
+        _UPSTREAM_QUOTA_CACHE.clear()
+        _UPSTREAM_GW_CACHE.clear()
         with _LOCK:
             if _PROXY_STATE.get("server") and int(_PROXY_STATE.get("port") or 0) == port:
                 try:
@@ -2068,6 +2116,8 @@ def upstream_gateway_action(action, args=None, cfg=None):
         }
 
     if act == "stop":
+        _UPSTREAM_QUOTA_CACHE.clear()
+        _UPSTREAM_GW_CACHE.clear()
         stopped = False
         proc = _UPSTREAM_PROC.get("proc")
         if proc and proc.poll() is None:

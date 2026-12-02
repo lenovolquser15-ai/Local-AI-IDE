@@ -682,7 +682,7 @@ class Handler(BaseHTTPRequestHandler):
                         "last_route": fmod.get_last_route(),
                         "usage": fl_usage,
                         "usage_by_model": fmod._usage_by_model_rows(fl_usage),
-                        "token_overview": fmod._compute_token_overview(cfg, entries=fl_entries, usage_obj=fl_usage),
+                        "token_overview": fmod._compute_token_overview(cfg, entries=fl_entries, usage_obj=fl_usage, use_cache=True),
                         "local_key_sync": (not tunneled and self.client_address[0] in ("127.0.0.1", "::1") and local_sync_mod.is_enabled(cfg)),
                     }
                 except Exception:

@@ -152,15 +152,20 @@ def pinned_context():
     return ssl.create_default_context()
 
 
+def _is_direct_host(host):
+    h = str(host or "").strip().strip("[]").lower()
+    return h in ("127.0.0.1", "localhost", "::1") or bool(re.match(r"^\d+(\.\d+){3}$", h))
+
+
 class PinHTTPConnection(http.client.HTTPConnection):
     def connect(self):
-        ip = resolve(self.host)
+        ip = self.host if _is_direct_host(self.host) else resolve(self.host)
         self.sock = socket.create_connection((ip, self.port), self.timeout, self.source_address)
 
 
 class PinHTTPSConnection(http.client.HTTPSConnection):
     def connect(self):
-        ip = resolve(self.host)
+        ip = self.host if _is_direct_host(self.host) else resolve(self.host)
         sock = socket.create_connection((ip, self.port), self.timeout, self.source_address)
         self.sock = pinned_context().wrap_socket(sock, server_hostname=self.host)
 
