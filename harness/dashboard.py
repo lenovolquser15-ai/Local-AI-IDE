@@ -4,7 +4,6 @@ top processes inspector, and CSV export."""
 import collections
 import csv
 import io
-import os
 import threading
 import time
 

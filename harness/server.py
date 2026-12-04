@@ -975,6 +975,22 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/session/export":
             sid = query.get("session", [""])[0]
+            fmt = query.get("format", ["md"])[0].strip().lower()
+            if fmt == "json":
+                data = session_mod.load(sid)
+                if data is None:
+                    _json_response(self, {"error": "no such session"}, 404)
+                    return
+                payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="%s.json"' % sid)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(payload)
+                return
             text = session_mod.export_markdown(sid)
             if text is None:
                 _json_response(self, {"error": "no such session"}, 404)
@@ -985,6 +1001,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Disposition", 'attachment; filename="%s.md"' % sid)
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(payload)
             return

@@ -9,11 +9,10 @@ Provides:
 """
 import ast
 import hashlib
-import json
 import os
 import re
 import socket
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 try:
     from . import dnsfix

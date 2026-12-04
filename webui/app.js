@@ -9614,6 +9614,18 @@ $('#cmdPaletteInput')?.addEventListener('keydown', (e) => {
   }
 });
 
+async function copySystemDiagnostics() {
+  try {
+    const d = await fetch('/api/diagnostics').then((r) => r.json());
+    const txt = JSON.stringify(d, null, 2);
+    if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(txt);
+    pushNotice('Диагностика скопирована в буфер обмена (v' + (d.version || '') + ')', 'ok');
+  } catch (err) {
+    pushNotice('Ошибка диагностики: ' + (err.message || err), 'bad');
+  }
+}
+$('#dashDiagBtn')?.addEventListener('click', copySystemDiagnostics);
+
 (async function boot() {
   if (localStorage.getItem('lh.rail') === '1') app.classList.add('rail');
   if (localStorage.getItem('lh.noright') === '1') app.classList.add('no-right');

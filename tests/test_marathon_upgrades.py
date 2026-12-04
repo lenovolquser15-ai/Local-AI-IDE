@@ -98,11 +98,17 @@ def test_session_search_file_grep_check_diagnostics_and_headers(isolated_env):
         diag = diag_resp.json()
         assert diag["ok"] is True and diag["sessions_count"] >= 2
 
-        # 2. Full-text session search
+        # 2. Full-text session search + JSON export
         s_res = requests.get(f"{base}/api/sessions/search", params={"q": "flash_attention"}, timeout=5).json()
         assert s_res["ok"] is True and s_res["count"] == 1
         assert s_res["results"][0]["id"] == sid1
         assert "flash_attention" in s_res["results"][0]["snippet"]
+
+        exp_json = requests.get(f"{base}/api/session/export", params={"session": sid1, "format": "json"}, timeout=5)
+        assert exp_json.status_code == 200
+        assert "application/json" in exp_json.headers.get("Content-Type", "")
+        assert exp_json.json()["meta"]["id"] == sid1
+        assert len(exp_json.json()["messages"]) == 2
 
         # 3. Full-text project grep (skips binary files)
         g_res = requests.get(f"{base}/api/files/grep", params={"q": "needle_123"}, timeout=5).json()

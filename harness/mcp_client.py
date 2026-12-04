@@ -5,7 +5,6 @@ import re
 import shlex
 import subprocess
 import threading
-import time
 
 from . import config as config_mod
 
