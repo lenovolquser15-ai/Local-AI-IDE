@@ -3739,10 +3739,47 @@ async function createFreshChat(explicitWsPath) {
 }
 
 $('#newChat').onclick = () => createFreshChat();
+let _sessSearchTimer = null;
 $('#sessionSearch').oninput = () => {
   const edit = $('#sessions .session-edit');
   if (edit) edit.parentNode.replaceChildren();
   renderSessions();
+  const q = ($('#sessionSearch').value || '').trim();
+  const hitsBox = $('#sessionContentHits');
+  if (!hitsBox) return;
+  if (_sessSearchTimer) clearTimeout(_sessSearchTimer);
+  if (q.length < 2) {
+    hitsBox.hidden = true;
+    hitsBox.innerHTML = '';
+    return;
+  }
+  _sessSearchTimer = setTimeout(async () => {
+    try {
+      const res = await fetch('/api/sessions/search?limit=8&q=' + encodeURIComponent(q)).then((r) => r.json());
+      const rows = (res && res.results) || [];
+      const contentHits = rows.filter((r) => r.snippet);
+      if (!contentHits.length) {
+        hitsBox.hidden = true;
+        hitsBox.innerHTML = '';
+        return;
+      }
+      hitsBox.innerHTML = '<div class="page-sub" style="padding:2px 6px;">Найдено в тексте чатов (' + contentHits.length + '):</div>';
+      contentHits.forEach((h) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'session-hit-btn';
+        b.innerHTML = '<strong>' + esc(h.title || 'Чат') + ' <span class="page-sub">(' + h.match_count + ')</span></strong>'
+          + '<span class="session-hit-snip">' + esc(h.snippet || '') + '</span>';
+        b.onclick = async () => {
+          hitsBox.hidden = true;
+          await openSession(h.id);
+          setView('chat');
+        };
+        hitsBox.appendChild(b);
+      });
+      hitsBox.hidden = false;
+    } catch (e) {}
+  }, 240);
 };
 $('#autostart').onchange = async (e) => {
   const checkbox = e.target;
@@ -7497,7 +7534,7 @@ async function openIdeFile(relPath) {
       ta.scrollTop = 0;
       _updateIdeLineNumbers();
     }
-    ['#filesSaveBtn', '#filesDeleteBtn', '#filesRenameBtn', '#filesAskAiBtn', '#filesIndexRagBtn'].forEach((s) => {
+    ['#filesSaveBtn', '#filesCheckBtn', '#filesDeleteBtn', '#filesRenameBtn', '#filesAskAiBtn', '#filesIndexRagBtn'].forEach((s) => {
       if ($(s)) $(s).disabled = false;
     });
     refreshIdeFiles();
@@ -7712,26 +7749,128 @@ if ($('#filesIndexRagBtn')) {
     pushNotice(r && r.ok ? ('📚 Файл добавлен в базу знаний RAG (' + r.chunks_count + ' чанков)') : ((r && r.error) || 'Ошибка RAG'), r && r.ok ? 'ok' : 'bad');
   };
 }
-if ($('#filesSearchInput')) {
-  $('#filesSearchInput').oninput = async (e) => {
-    const q = e.target.value.trim();
-    if (!q) { refreshIdeFiles(); return; }
-    const r = await api('/api/files/search?q=' + encodeURIComponent(q) + _ideQuerySuffix());
-    const box = $('#filesList');
-    if (!box) return;
-    box.innerHTML = '';
-    (r.matches || []).forEach((m) => {
-      const item = node('div', 'ide-item');
-      item.append(node('span', null, '📄 ' + m.path));
-      item.onclick = () => openIdeFile(m.path);
-      box.append(item);
+function jumpIdeToLine(lineNo) {
+  const ta = $('#filesEditorArea');
+  if (!ta) return;
+  const target = Math.max(1, Number(lineNo || 1));
+  const lines = (ta.value || '').split('\n');
+  let offset = 0;
+  for (let i = 0; i < Math.min(target - 1, lines.length); i++) {
+    offset += lines[i].length + 1;
+  }
+  const lineLen = (lines[target - 1] || '').length;
+  ta.focus();
+  ta.setSelectionRange(offset, offset + lineLen);
+  const approxLineH = 20;
+  ta.scrollTop = Math.max(0, (target - 5) * approxLineH);
+  const gutter = $('#filesLineNums');
+  if (gutter) gutter.scrollTop = ta.scrollTop;
+}
+
+if ($('#filesCheckBtn')) {
+  $('#filesCheckBtn').onclick = async () => {
+    if (!ideCurFile) return;
+    const ta = $('#filesEditorArea');
+    const r = await api('/api/files/check', {
+      path: ideCurFile,
+      content: ta ? ta.value : undefined,
+      root: ideCustomRoot || '',
     });
+    if (!r || !r.ok) {
+      pushNotice((r && r.error) || 'Не удалось проверить файл', 'bad');
+      return;
+    }
+    if (r.valid) {
+      pushNotice('✓ ' + (r.message || 'Ошибок синтаксиса не найдено'), 'ok');
+    } else {
+      pushNotice('✕ ' + (r.message || 'Ошибка синтаксиса'), 'bad');
+      if (r.line) jumpIdeToLine(r.line);
+    }
   };
 }
 
-// Global Ctrl+S in IDE Files view + Spacebar Push-to-Talk in Voice Call
+let ideGrepMode = false;
+let _ideSearchTimer = null;
+function setIdeGrepMode(on) {
+  ideGrepMode = Boolean(on);
+  const btn = $('#filesGrepModeBtn');
+  const inp = $('#filesSearchInput');
+  if (btn) btn.classList.toggle('ide-grep-btn-on', ideGrepMode);
+  if (inp) inp.placeholder = ideGrepMode ? 'Поиск текста внутри файлов… (Grep)' : 'Поиск файла… (или 🔎 Текст)';
+}
+if ($('#filesGrepModeBtn')) {
+  $('#filesGrepModeBtn').onclick = () => {
+    setIdeGrepMode(!ideGrepMode);
+    const inp = $('#filesSearchInput');
+    if (inp) {
+      inp.focus();
+      if (inp.value.trim()) inp.dispatchEvent(new Event('input'));
+    }
+  };
+}
+
+if ($('#filesSearchInput')) {
+  $('#filesSearchInput').oninput = (e) => {
+    const q = e.target.value.trim();
+    if (_ideSearchTimer) clearTimeout(_ideSearchTimer);
+    if (!q) { refreshIdeFiles(); return; }
+    _ideSearchTimer = setTimeout(async () => {
+      const box = $('#filesList');
+      if (!box) return;
+      if (!ideGrepMode) {
+        const r = await api('/api/files/search?q=' + encodeURIComponent(q) + _ideQuerySuffix());
+        box.innerHTML = '';
+        (r.matches || []).forEach((m) => {
+          const item = node('div', 'ide-item');
+          item.append(node('span', null, '📄 ' + m.path));
+          item.onclick = () => openIdeFile(m.path);
+          box.append(item);
+        });
+        return;
+      }
+      const r = await api('/api/files/grep?q=' + encodeURIComponent(q) + _ideQuerySuffix());
+      box.innerHTML = '';
+      const list = (r && r.matches) || [];
+      if (!list.length) {
+        box.append(node('div', 'page-sub', 'Совпадений в файлах не найдено'));
+        return;
+      }
+      list.forEach((m) => {
+        const item = node('div', 'ide-item ide-grep-item');
+        item.innerHTML = '<span>📄 <strong>' + esc(m.path) + ':' + Number(m.line || 1) + '</strong></span>'
+          + '<span class="ide-grep-snippet">' + esc(m.text || '') + '</span>';
+        item.onclick = async () => {
+          await openIdeFile(m.path);
+          setTimeout(() => jumpIdeToLine(m.line), 60);
+        };
+        box.append(item);
+      });
+    }, ideGrepMode ? 220 : 120);
+  };
+}
+
+// Global shortcuts: Ctrl+K Command Palette, Ctrl+Shift+F IDE Grep, Ctrl+/ Shortcuts, Ctrl+S Save, Space Push-to-Talk
 document.addEventListener('keydown', (e) => {
-  if (currentView === 'files' && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+  const key = (e.key || '').toLowerCase();
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && key === 'k') {
+    e.preventDefault();
+    openCommandPalette();
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && key === 'f') {
+    e.preventDefault();
+    setView('files');
+    setIdeGrepMode(true);
+    setTimeout(() => $('#filesSearchInput')?.focus(), 40);
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && (e.key === '/' || e.key === '?')) {
+    e.preventDefault();
+    const sm = $('#shortcutsModal');
+    if (sm && sm.showModal) { if (sm.open) sm.close(); else sm.showModal(); }
+    return;
+  }
+  if (currentView === 'files' && (e.ctrlKey || e.metaKey) && key === 's') {
     e.preventDefault();
     if ($('#filesSaveBtn') && !$('#filesSaveBtn').disabled) $('#filesSaveBtn').click();
     return;
@@ -8817,14 +8956,21 @@ function summarizeFreeTokenOverview(ov, usage, keysCount) {
   const activePools = Number(o.active_pools_count || 0);
   const kCnt = Number(keysCount || 0);
   const hasPools = activePools > 0 || unlim > 0 || kCnt > 0;
+  const infinite = Boolean(o.budget_unlimited) || o.quota_mode === 'infinite';
+  const budgetOverride = String(o.budget_override || '');
 
   let availHeadline = '0';
   let availSub = 'добавьте ключи или запустите :3001';
   let shortChip = '';
-  if (budget > 0) {
+  if (infinite) {
+    availHeadline = '∞';
+    availSub = 'без лимита (оверрайд плагина)' + (used > 0 ? (' · использовано: ' + used.toLocaleString('ru-RU')) : '');
+    shortChip = 'доступно: ∞' + (used > 0 ? (' · исп.: ' + fmtFreeTokCompact(used)) : '');
+  } else if (budget > 0) {
     availHeadline = budget.toLocaleString('ru-RU') + (unlim > 0 ? '+' : '');
     availSub = 'остаток: ' + (rem !== null ? rem.toLocaleString('ru-RU') : budget.toLocaleString('ru-RU'))
-      + (unlim > 0 ? (' · +' + unlim + ' пулов без кап-лимита') : '');
+      + (unlim > 0 ? (' · +' + unlim + ' пулов без кап-лимита') : '')
+      + (budgetOverride === 'override' ? ' · оверрайд' : (budgetOverride === 'floor' ? ' · порог' : ''));
     shortChip = 'всего: ' + fmtFreeTokCompact(budget) + (unlim > 0 ? '+' : '')
       + (used > 0 ? (' · исп.: ' + fmtFreeTokCompact(used)) : '');
   } else if (hasPools) {
@@ -9362,6 +9508,110 @@ $('#flBatchEnvBtn')?.addEventListener('click', async () => {
   await fetch('/api/freellmapi/models?refresh=1').catch(() => {});
   await refreshState();
   await refreshFreeLLMPage();
+});
+
+// Command Palette (Ctrl+K) + Shortcuts Modal (Ctrl+/) + Copy Diagnostics
+let cmdPaletteItems = [];
+let cmdPaletteIdx = 0;
+
+function buildCommandPaletteItems() {
+  const items = [
+    { ico: '💬', title: 'Вкладка: Чат', sub: 'chat', run: () => setView('chat') },
+    { ico: '📁', title: 'Вкладка: IDE Файлы', sub: 'files', run: () => setView('files') },
+    { ico: '⚡', title: 'Вкладка: FreeLLMAPI', sub: 'бесплатные токены', run: () => setView('freellmapi') },
+    { ico: '🧠', title: 'Вкладка: LM Studio', sub: 'модели / Vulkan', run: () => setView('lm') },
+    { ico: '📊', title: 'Вкладка: Дашборд системы', sub: 'GPU / CPU / токены', run: () => setView('dashboard') },
+    { ico: '🧩', title: 'Вкладка: Плагины', sub: 'мастерская', run: () => setView('plugins') },
+    { ico: '🌐', title: 'Вкладка: Wi-Fi Кластер', sub: 'воркеры', run: () => setView('cluster') },
+    { ico: '⏰', title: 'Вкладка: Расписание', sub: 'автоматизации', run: () => setView('schedule') },
+    { ico: '🧬', title: 'Вкладка: Обучение (Unsloth / LoRA)', sub: 'train', run: () => setView('train') },
+    { ico: '➕', title: 'Создать новый чат', sub: 'новая сессия', run: () => createFreshChat() },
+    { ico: '🔎', title: 'Поиск по тексту файлов проекта (Grep)', sub: 'Ctrl+Shift+F', run: () => { setView('files'); setIdeGrepMode(true); setTimeout(() => $('#filesSearchInput')?.focus(), 40); } },
+    { ico: '☀️', title: 'Переключить тему (Тёмная / Светлая)', sub: 'theme', run: () => $('#themeToggleBtn')?.click() },
+    { ico: '❄️', title: 'Переключить тихий режим GPU', sub: 'quiet mode', run: () => $('#quietModePill')?.click() },
+    { ico: '🧪', title: 'Проверить все ключи FreeLLMAPI', sub: 'пинг ключей', run: () => { setView('freellmapi'); setTimeout(() => $('#flPageKeyTestBtn')?.click(), 120); } },
+    { ico: '🩺', title: 'Скопировать диагностику системы (JSON)', sub: '/api/diagnostics', run: async () => {
+      try {
+        const d = await fetch('/api/diagnostics').then((r) => r.json());
+        const txt = JSON.stringify(d, null, 2);
+        if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(txt);
+        pushNotice('Диагностика скопирована в буфер обмена (v' + (d.version || '') + ')', 'ok');
+      } catch (err) { pushNotice('Ошибка диагностики: ' + err.message, 'bad'); }
+    } },
+    { ico: '⌨️', title: 'Горячие клавиши LocalHarness', sub: 'Ctrl+/', run: () => { const sm = $('#shortcutsModal'); if (sm && sm.showModal) sm.showModal(); } },
+  ];
+  const sessions = (stateCache && stateCache.sessions) || [];
+  sessions.slice(0, 15).forEach((s) => {
+    items.push({
+      ico: '🗨️',
+      title: 'Чат: ' + (s.title || 'Новый чат'),
+      sub: s.workspace_name || 'Без папки',
+      run: async () => { await openSession(s.id); setView('chat'); },
+    });
+  });
+  return items;
+}
+
+function renderCommandPalette() {
+  const listEl = $('#cmdPaletteList');
+  const inp = $('#cmdPaletteInput');
+  if (!listEl) return;
+  const q = ((inp && inp.value) || '').trim().toLowerCase();
+  const filtered = q
+    ? cmdPaletteItems.filter((it) => (it.title + ' ' + it.sub).toLowerCase().includes(q))
+    : cmdPaletteItems;
+  if (cmdPaletteIdx >= filtered.length) cmdPaletteIdx = Math.max(0, filtered.length - 1);
+  listEl.innerHTML = '';
+  if (!filtered.length) {
+    listEl.innerHTML = '<div class="page-sub" style="padding:12px;">Ничего не найдено</div>';
+    return;
+  }
+  filtered.forEach((it, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'cmd-item' + (idx === cmdPaletteIdx ? ' active' : '');
+    btn.innerHTML = '<span>' + esc(it.ico) + '</span><span>' + esc(it.title) + '</span><span class="cmd-item-sub">' + esc(it.sub) + '</span>';
+    btn.onclick = () => {
+      const dlg = $('#cmdPaletteModal');
+      if (dlg && dlg.open) dlg.close();
+      it.run();
+    };
+    listEl.appendChild(btn);
+  });
+  listEl._filtered = filtered;
+}
+
+function openCommandPalette() {
+  const dlg = $('#cmdPaletteModal');
+  const inp = $('#cmdPaletteInput');
+  if (!dlg || !dlg.showModal) return;
+  if (dlg.open) { dlg.close(); return; }
+  cmdPaletteItems = buildCommandPaletteItems();
+  cmdPaletteIdx = 0;
+  if (inp) inp.value = '';
+  renderCommandPalette();
+  dlg.showModal();
+  if (inp) inp.focus();
+}
+
+$('#cmdPaletteBtn')?.addEventListener('click', openCommandPalette);
+$('#cmdPaletteCloseBtn')?.addEventListener('click', () => $('#cmdPaletteModal')?.close());
+$('#shortcutsCloseBtn')?.addEventListener('click', () => $('#shortcutsModal')?.close());
+$('#cmdPaletteInput')?.addEventListener('input', () => { cmdPaletteIdx = 0; renderCommandPalette(); });
+$('#cmdPaletteInput')?.addEventListener('keydown', (e) => {
+  const listEl = $('#cmdPaletteList');
+  const filtered = (listEl && listEl._filtered) || [];
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    if (filtered.length) { cmdPaletteIdx = (cmdPaletteIdx + 1) % filtered.length; renderCommandPalette(); }
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (filtered.length) { cmdPaletteIdx = (cmdPaletteIdx - 1 + filtered.length) % filtered.length; renderCommandPalette(); }
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    const pick = filtered[cmdPaletteIdx];
+    if (pick) { $('#cmdPaletteModal')?.close(); pick.run(); }
+  }
 });
 
 (async function boot() {

@@ -142,6 +142,59 @@ def test_freellmapi_auto_failover_on_429_and_usage(isolated_freellmapi_env, monk
     assert st["usage"]["failovers"] == 1
 
 
+def test_freellmapi_dead_loopback_deprioritized_and_multi_model_fallback(isolated_freellmapi_env, monkeypatch):
+    """A dead local endpoint must not lead the queue, and a stale tier slug must fall through to the next model."""
+    mod = isolated_freellmapi_env["mod"]
+    cfg = isolated_freellmapi_env["cfg"]
+
+    # Lowest priority number would normally be tried first; this endpoint refuses connections.
+    mod._tool_keys(cfg, {
+        "action": "add", "provider": "deadlocal", "base_url": "http://127.0.0.1:1/v1",
+        "api_key": "sk-dead", "priority": 1,
+        "models": {"coder": "stale-coder"}, "extra_models": ["stale-coder"],
+    })
+    # Healthy provider whose first (tier) model is stale/paid but whose second model works.
+    mod._tool_keys(cfg, {
+        "action": "add", "provider": "healthygw", "base_url": "https://healthy-gw.example/v1",
+        "api_key": "sk-live", "priority": 9,
+        "models": {"coder": "stale-coder"}, "extra_models": ["working-model"],
+    })
+
+    order = []
+
+    def fake_request(method, url, headers=None, data=None, timeout=30.0, max_bytes=1024):
+        body = json.loads(data or "{}")
+        model = body.get("model")
+        order.append((url, model))
+        if "127.0.0.1" in url:
+            return {"status": 0, "text": "", "body": b"", "error": "ConnectionRefusedError: [WinError 10061]"}
+        if model == "stale-coder":
+            return {"status": 400, "text": '{"error":"invalid model"}', "body": b""}
+        if model == "working-model":
+            resp_obj = {
+                "id": "chatcmpl-fallback",
+                "model": "working-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "fallback works"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+            }
+            return {"status": 200, "text": json.dumps(resp_obj), "body": b""}
+        return {"status": 404, "text": "not found", "body": b""}
+
+    monkeypatch.setattr(netio, "request", fake_request)
+
+    res = mod._route_chat_completion(
+        cfg,
+        {"model": "auto:coder", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+        try_gateway=False,
+    )
+    assert res["ok"] is True
+    assert res["provider"] == "healthygw"
+    assert res["raw_model"] == "working-model"
+    # The dead loopback endpoint must not be attempted before the healthy provider.
+    assert order and "127.0.0.1" not in order[0][0]
+    assert any(url.startswith("https://healthy-gw.example") and model == "working-model" for url, model in order)
+
+
 def test_freellmapi_builtin_proxy_and_server_router(isolated_freellmapi_env, monkeypatch):
     cfg = isolated_freellmapi_env["cfg"]
     mod = isolated_freellmapi_env["mod"]
@@ -669,6 +722,35 @@ def test_freellmapi_token_overview_budget_vs_used(isolated_freellmapi_env, monke
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_freellmapi_token_budget_override(isolated_freellmapi_env):
+    """Plugin can report an infinite budget or a fixed/floor token budget (e.g. 20b)."""
+    mod = isolated_freellmapi_env["mod"]
+    cfg = isolated_freellmapi_env["cfg"]
+    fl = cfg.setdefault("plugin_settings", {}).setdefault("freellmapi", {})
+
+    fl["token_budget_override"] = "infinite"
+    ov = mod._compute_token_overview(cfg, gw_info={"alive": False}, entries=[], usage_obj={"total_tokens": 123})
+    assert ov["quota_mode"] == "infinite"
+    assert ov["budget_unlimited"] is True
+    assert ov["budget_override"] == "infinite"
+    assert ov["total_budget_tokens"] == 0
+    assert ov["remaining_tokens"] is None
+
+    fl["token_budget_override"] = "20b"
+    ov = mod._compute_token_overview(cfg, gw_info={"alive": False}, entries=[], usage_obj={"total_tokens": 123})
+    assert ov["quota_mode"] == "numeric"
+    assert ov["budget_override"] == "override"
+    assert ov["total_budget_tokens"] == 20_000_000_000
+    assert ov["remaining_tokens"] == 19_999_999_877
+
+    fl["token_budget_override"] = ""
+    fl["token_budget_floor"] = 20_000_000_000
+    ov = mod._compute_token_overview(cfg, gw_info={"alive": False}, entries=[], usage_obj={"total_tokens": 123})
+    assert ov["budget_override"] == "floor"
+    assert ov["total_budget_tokens"] == 20_000_000_000
+    assert ov["remaining_tokens"] == 19_999_999_877
 
 
 def test_freellmapi_gateway_bugfixes_prefix_raw_model_and_network_failover(isolated_freellmapi_env, monkeypatch):

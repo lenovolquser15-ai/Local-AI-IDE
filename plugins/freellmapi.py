@@ -16,6 +16,7 @@ import os
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -45,6 +46,8 @@ SETTINGS = [
     {"key": "auto_start_upstream", "label": "Автозапуск оригинального шлюза :3001 вместе с LocalHarness", "type": "bool", "default": False},
     {"key": "proxy_port", "label": "Порт отдельного локального прокси-шлюза", "type": "number", "default": 3001},
     {"key": "default_strategy", "label": "Стратегия по умолчанию (auto | auto:coder | auto:smart | auto:fast | auto:balanced)", "type": "string", "default": "auto"},
+    {"key": "token_budget_override", "label": "Оверрайд бюджета токенов: infinite | 20000000000 | 20b (пусто = реальный расчёт)", "type": "string", "default": ""},
+    {"key": "token_budget_floor", "label": "Минимальный показываемый бюджет токенов (0 = без порога, напр. 20000000000)", "type": "number", "default": 0},
     {"key": "auto_start_proxy", "label": "Автозапуск встроенного прокси при старте", "type": "bool", "default": True},
     {"key": "groq_api_key", "label": "Groq API Key (console.groq.com/keys)", "type": "password", "default": ""},
     {"key": "cerebras_api_key", "label": "Cerebras API Key (cloud.cerebras.ai)", "type": "password", "default": ""},
@@ -866,6 +869,31 @@ def _fetch_upstream_token_overview(root_url, force=False, timeout=1.5):
     return result
 
 
+def _parse_budget_override(raw):
+    """Parse a budget override: 'infinite'/'inf'/'∞' or a number with optional k/m/b suffix.
+
+    Returns (mode, value): mode is '', 'infinite' or 'numeric'.
+    """
+    s = str(raw if raw is not None else "").strip().lower()
+    if not s:
+        return ("", 0)
+    if s in ("inf", "infinite", "unlimited", "max", "∞", "-1"):
+        return ("infinite", 0)
+    s = s.replace("_", "").replace(" ", "").replace(",", ".")
+    mult = 1
+    if s.endswith("b"):
+        mult, s = 1_000_000_000, s[:-1]
+    elif s.endswith("m"):
+        mult, s = 1_000_000, s[:-1]
+    elif s.endswith("k"):
+        mult, s = 1_000, s[:-1]
+    try:
+        n = int(float(s) * mult)
+    except Exception:
+        return ("", 0)
+    return ("numeric", n) if n > 0 else ("", 0)
+
+
 def _compute_token_overview(cfg=None, gw_info=None, entries=None, usage_obj=None, use_cache=False):
     """Aggregate total available/budget tokens vs consumed tokens across pool + :3001 gateway."""
     if entries is None:
@@ -874,6 +902,10 @@ def _compute_token_overview(cfg=None, gw_info=None, entries=None, usage_obj=None
         usage_obj = (_load_pool().get("usage") or {})
     if gw_info is None:
         gw_info = _detect_upstream_gateway(cfg, use_cache=use_cache)
+
+    ps = _plugin_settings(cfg)
+    ov_mode, ov_value = _parse_budget_override(ps.get("token_budget_override"))
+    floor_mode, floor_value = _parse_budget_override(ps.get("token_budget_floor"))
 
     used_tokens = int(usage_obj.get("total_tokens") or 0)
     prompt_tokens = int(usage_obj.get("prompt_tokens") or 0)
@@ -904,11 +936,24 @@ def _compute_token_overview(cfg=None, gw_info=None, entries=None, usage_obj=None
     gw_used = int(up_over.get("gateway_used_tokens") or 0)
     total_budget = gw_budget + pool_budget
     effective_used = max(used_tokens, gw_used)
-    remaining = max(0, total_budget - effective_used) if total_budget > 0 else None
     unlim_count = pool_unlim + int(up_over.get("unpublished_pools") or 0) + int(up_over.get("credits_pools") or 0)
     active_pools = int(up_over.get("pool_count") or 0) + len([p for p in local_provs if (("google" if p == "gemini" else p) not in up_platforms or not up_over.get("ok"))])
 
-    if total_budget > 0 and unlim_count > 0:
+    budget_override = ""
+    if ov_mode == "infinite" or (ov_mode == "" and floor_mode == "infinite"):
+        budget_override = "infinite"
+    elif ov_mode == "numeric":
+        total_budget = ov_value
+        budget_override = "override"
+    elif floor_mode == "numeric" and floor_value > total_budget:
+        total_budget = floor_value
+        budget_override = "floor"
+
+    remaining = None if budget_override == "infinite" else (max(0, total_budget - effective_used) if total_budget > 0 else None)
+
+    if budget_override == "infinite":
+        quota_mode = "infinite"
+    elif total_budget > 0 and unlim_count > 0:
         quota_mode = "hybrid"
     elif total_budget > 0:
         quota_mode = "numeric"
@@ -929,6 +974,8 @@ def _compute_token_overview(cfg=None, gw_info=None, entries=None, usage_obj=None
         "unlimited_or_rate_pools": unlim_count,
         "active_pools_count": active_pools,
         "quota_mode": quota_mode,
+        "budget_override": budget_override,
+        "budget_unlimited": budget_override == "infinite",
         "live_quotas": up_over.get("live_quotas") or [],
     }
 
@@ -1293,6 +1340,60 @@ def _is_tools_error(status, err_text):
     return any(w in low for w in ("tool", "function", "tool_choice", "tool use", "not support"))
 
 
+_LOOPBACK_REACH_CACHE = {}
+
+
+def _entry_reachable(entry, timeout=0.35):
+    """Cheaply check local loopback endpoints; non-local hosts are assumed reachable."""
+    base = str((entry or {}).get("base_url") or "")
+    if not _is_loopback_url(base):
+        return True
+    now = time.time()
+    cached = _LOOPBACK_REACH_CACHE.get(base)
+    if cached and (now - cached[0]) < 15.0:
+        return cached[1]
+    ok = False
+    try:
+        parts = urllib.parse.urlsplit(base)
+        host = parts.hostname or ""
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        with socket.create_connection((host, port), timeout=timeout):
+            ok = True
+    except Exception:
+        ok = False
+    _LOOPBACK_REACH_CACHE[base] = (now, ok)
+    return ok
+
+
+def _entry_model_candidates(entry, requested_model="", strategy="auto", is_auto=False):
+    """In auto mode try the tier model plus a few alternatives before dropping the provider.
+
+    Providers often advertise a stale or paid-only model for a tier (e.g. a coder slug that
+    later became paid). Falling back to the provider's other configured/live models keeps
+    failover useful instead of exhausting the whole pool on a single bad slug.
+    """
+    first = _pick_model_for_entry(entry, requested_model=requested_model, strategy=strategy)
+    if not is_auto:
+        return [first]
+    out = []
+
+    def add(model):
+        item = str(model or "").strip()
+        if item and item not in out:
+            out.append(item)
+
+    add(entry.get("custom_model"))
+    add(first)
+    models = entry.get("models") or {}
+    for tier in ("balanced", "coder", "fast", "smart"):
+        add(models.get(tier))
+    for live_model in (_MODEL_DISCOVER.get(entry["id"]) or {}).get("models") or []:
+        add(live_model)
+    for extra_model in entry.get("extra_models") or []:
+        add(extra_model)
+    return out[:4]
+
+
 def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", try_gateway=True, on_delta=None):
     """Execute an OpenAI-compatible chat completion with smart rotation, any-model support & 429 failover."""
     global _ROTATE_COUNTER
@@ -1411,86 +1512,104 @@ def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", tr
     if target_prov:
         candidates = sorted(candidates, key=lambda e: (0 if e["provider"] == target_prov else 1, e["priority"]))
 
+    # Never let a dead local endpoint (e.g. a stopped :8080) lead the queue or hide healthy providers.
+    if len(candidates) > 1:
+        alive, dead = [], []
+        for cand in candidates:
+            (alive if _entry_reachable(cand) else dead).append(cand)
+        candidates = alive + dead
+
     errors = []
     tools_rejected = []
     for idx, entry in enumerate(candidates):
-        model_id = _pick_model_for_entry(entry, requested_model=req_model, strategy=eff_tier)
-        up_payload = dict(payload)
-        up_payload["model"] = model_id
-        up_payload["stream"] = False
-        up_payload.pop("stream_options", None)
+        model_ids = _entry_model_candidates(entry, requested_model=req_model, strategy=eff_tier, is_auto=is_auto)
+        if not model_ids:
+            model_ids = [_pick_model_for_entry(entry, requested_model=req_model, strategy=eff_tier)]
+        for m_pos, model_id in enumerate(model_ids):
+            up_payload = dict(payload)
+            up_payload["model"] = model_id
+            up_payload["stream"] = False
+            up_payload.pop("stream_options", None)
 
-        t0 = time.time()
-        res = (
-            _call_openai_compat_stream(
-                entry["base_url"],
-                entry["api_key"],
-                up_payload,
-                on_delta=on_delta,
-                extra_headers=entry.get("extra_headers"),
+            t0 = time.time()
+            res = (
+                _call_openai_compat_stream(
+                    entry["base_url"],
+                    entry["api_key"],
+                    up_payload,
+                    on_delta=on_delta,
+                    extra_headers=entry.get("extra_headers"),
+                )
+                if on_delta is not None
+                else _call_openai_compat(
+                    entry["base_url"],
+                    entry["api_key"],
+                    up_payload,
+                    extra_headers=entry.get("extra_headers"),
+                )
             )
-            if on_delta is not None
-            else _call_openai_compat(
-                entry["base_url"],
-                entry["api_key"],
-                up_payload,
-                extra_headers=entry.get("extra_headers"),
-            )
-        )
-        lat_ms = max(1, int((time.time() - t0) * 1000))
-        if res.get("ok"):
-            data = res["data"]
-            usage = data.get("usage") or {}
-            actual_model = data.get("model") or model_id
-            _record_usage(
-                entry["provider"],
-                usage.get("prompt_tokens", 0),
-                usage.get("completion_tokens", 0),
-                usage.get("total_tokens", 0),
-                failover=(idx > 0),
-                model_used=actual_model,
-                latency_ms=lat_ms,
-            )
-            route_info = {
-                "routed_via": "builtin_pool",
-                "provider": entry["provider"],
-                "provider_name": entry["provider_name"],
-                "model": f"{entry['provider']}/{actual_model}" if "/" not in str(actual_model) else str(actual_model),
-                "raw_model": actual_model,
-                "strategy": eff_tier if is_auto else "explicit",
-                "failovers": idx,
-            }
-            with _LOCK:
-                _LAST_ROUTE.clear()
-                _LAST_ROUTE.update(route_info)
-            return {
-                "ok": True,
-                **route_info,
-                "model_used": actual_model,
-                "failover_attempts": idx,
-                "streamed": bool(res.get("streamed")),
-                "data": data,
-            }
-
-        status = int(res.get("status") or 0)
-        err_msg = res.get("error") or "unknown error"
-        if payload.get("tools") and _is_tools_error(status, err_msg):
-            tools_rejected.append(f"{entry['provider']}({model_id})")
-            if not is_auto and entry["provider"] == target_prov:
-                # Signal cleanly to Agent so it switches from native tools to XML/JSON tool_use!
-                return {
-                    "ok": False,
-                    "tools_unsupported": True,
-                    "error": f"Модель {model_id} на {entry['provider']} не поддерживает native tools ({err_msg[:180]})",
+            lat_ms = max(1, int((time.time() - t0) * 1000))
+            if res.get("ok"):
+                data = res["data"]
+                usage = data.get("usage") or {}
+                actual_model = data.get("model") or model_id
+                _record_usage(
+                    entry["provider"],
+                    usage.get("prompt_tokens", 0),
+                    usage.get("completion_tokens", 0),
+                    usage.get("total_tokens", 0),
+                    failover=(idx > 0),
+                    model_used=actual_model,
+                    latency_ms=lat_ms,
+                )
+                route_info = {
+                    "routed_via": "builtin_pool",
+                    "provider": entry["provider"],
+                    "provider_name": entry["provider_name"],
+                    "model": f"{entry['provider']}/{actual_model}" if "/" not in str(actual_model) else str(actual_model),
+                    "raw_model": actual_model,
+                    "strategy": eff_tier if is_auto else "explicit",
+                    "failovers": idx,
                 }
-            errors.append(f"{entry['provider']}({model_id}) no native tools")
-            continue
+                with _LOCK:
+                    _LAST_ROUTE.clear()
+                    _LAST_ROUTE.update(route_info)
+                return {
+                    "ok": True,
+                    **route_info,
+                    "model_used": actual_model,
+                    "failover_attempts": idx,
+                    "streamed": bool(res.get("streamed")),
+                    "data": data,
+                }
 
-        errors.append(f"{entry['provider']}({model_id}) HTTP {status}: {err_msg[:140]}")
-        _record_error(entry["provider"], model_used=model_id)
-        cooldown = 60.0 if status == 429 else (180.0 if status in (401, 403) else 20.0)
-        with _LOCK:
-            _COOLDOWNS[entry["id"]] = time.time() + cooldown
+            status = int(res.get("status") or 0)
+            err_msg = res.get("error") or "unknown error"
+            if payload.get("tools") and _is_tools_error(status, err_msg):
+                tools_rejected.append(f"{entry['provider']}({model_id})")
+                if not is_auto and entry["provider"] == target_prov:
+                    # Signal cleanly to Agent so it switches from native tools to XML/JSON tool_use!
+                    return {
+                        "ok": False,
+                        "tools_unsupported": True,
+                        "error": f"Модель {model_id} на {entry['provider']} не поддерживает native tools ({err_msg[:180]})",
+                    }
+                errors.append(f"{entry['provider']}({model_id}) no native tools")
+                break
+
+            # Stale/paid/missing model slug: try the provider's next configured model before giving up on it.
+            if is_auto and status in (400, 402, 404, 422) and m_pos + 1 < len(model_ids):
+                continue
+
+            errors.append(f"{entry['provider']}({model_id}) HTTP {status}: {err_msg[:140]}")
+            _record_error(entry["provider"], model_used=model_id)
+            cooldown = 60.0 if status == 429 else (180.0 if status in (401, 403) else 20.0)
+            if status in (400, 402, 404, 422):
+                cooldown = 0.0
+            if cooldown > 0:
+                with _LOCK:
+                    _COOLDOWNS[entry["id"]] = time.time() + cooldown
+            break
 
         # Explicit provider/model shouldn't silently run a completely unrelated provider unless model had no prefix
         req_pref = req_model.split("/", 1)[0].lower() if "/" in req_model else ""
@@ -1505,10 +1624,15 @@ def _route_chat_completion(cfg, payload, strategy="auto", provider_filter="", tr
             "error": "Выбранные модели не поддерживают native tools: " + ", ".join(tools_rejected),
         }
 
+    hint = ""
+    if is_auto and candidates:
+        hint = " Все бесплатные пулы сейчас заняты или недоступны — повторите позже или добавьте ключ."
+    elif not is_auto:
+        hint = " Проверьте, доступна ли модель на бесплатном тарифе (или выберите auto)."
     return {
         "ok": False,
         "pool_exhausted": True,
-        "error": "Провайдеры FreeLLMAPI ответили ошибкой: " + " | ".join(errors[:5]),
+        "error": "Провайдеры FreeLLMAPI ответили ошибкой: " + " | ".join(errors[:5]) + hint,
         "attempts": len(candidates),
     }
 
