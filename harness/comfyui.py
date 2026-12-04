@@ -115,7 +115,7 @@ def generate_image(cfg, prompt, negative_prompt="", width=512, height=512, steps
             hist = _get_json(url + "/history/" + prompt_id)
             if prompt_id in hist:
                 outputs = hist[prompt_id].get("outputs", {})
-                for node_id, node_out in outputs.items():
+                for _node_id, node_out in outputs.items():
                     imgs = node_out.get("images", [])
                     if imgs:
                         fname = imgs[0].get("filename")

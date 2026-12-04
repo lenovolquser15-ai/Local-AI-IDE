@@ -845,41 +845,41 @@ class Agent:
                     "<shell>", "<list_dir>", "<grep>", "<python>",
                 )
 
-                def _smart_delta(piece):
-                    if protocol != "json":
-                        if any(t in piece for t in _SUPPRESS_TAGS):
-                            stream_state["suppress"] = True
-                            idx = min(x for x in (piece.find(t) for t in _SUPPRESS_TAGS) if x >= 0)
+                def _smart_delta(piece, _proto=protocol, _tags=_SUPPRESS_TAGS, _st=stream_state):
+                    if _proto != "json":
+                        if any(t in piece for t in _tags):
+                            _st["suppress"] = True
+                            idx = min(x for x in (piece.find(t) for t in _tags) if x >= 0)
                             if idx > 0:
                                 self._delta(piece[:idx])
                             return
-                        if not stream_state["suppress"]:
+                        if not _st["suppress"]:
                             self._delta(piece)
                         return
-                    if stream_state["suppress"]:
+                    if _st["suppress"]:
                         return
-                    stream_state["buf"] += piece
-                    probe = stream_state["buf"].lstrip()
+                    _st["buf"] += piece
+                    probe = _st["buf"].lstrip()
                     if not probe:
                         return
-                    if not stream_state["started"]:
+                    if not _st["started"]:
                         if len(probe) < 18 and (probe[0] in "{[`<" or "Action:"[:len(probe)] == probe):
                             return
-                        if probe.startswith(("{", "[", "```", "Action:") + _SUPPRESS_TAGS):
-                            stream_state["suppress"] = True
+                        if probe.startswith(("{", "[", "```", "Action:") + _tags):
+                            _st["suppress"] = True
                             return
-                        stream_state["started"] = True
-                        out_chunk = stream_state["buf"]
-                        stream_state["buf"] = ""
+                        _st["started"] = True
+                        out_chunk = _st["buf"]
+                        _st["buf"] = ""
                     else:
-                        out_chunk = stream_state["buf"]
-                        stream_state["buf"] = ""
-                    for marker in _SUPPRESS_TAGS + ('{"tool"',):
+                        out_chunk = _st["buf"]
+                        _st["buf"] = ""
+                    for marker in _tags + ('{"tool"',):
                         mpos = out_chunk.find(marker)
                         if mpos != -1:
                             if mpos > 0:
                                 self._delta(out_chunk[:mpos])
-                            stream_state["suppress"] = True
+                            _st["suppress"] = True
                             return
                     self._delta(out_chunk)
 

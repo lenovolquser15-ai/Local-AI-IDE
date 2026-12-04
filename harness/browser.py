@@ -24,7 +24,7 @@ def _ws_url(cdp):
         tabs = requests.get(cdp.rstrip("/") + "/json/version", timeout=4).json()
         return tabs.get("webSocketDebuggerUrl")
     except Exception as exc:
-        raise BrowserError("Chrome не отвечает на %s. Запусти его с --remote-debugging-port=9222." % cdp)
+        raise BrowserError("Chrome не отвечает на %s. Запусти его с --remote-debugging-port=9222." % cdp) from exc
 
 
 class _Frame:
@@ -110,7 +110,7 @@ def tabs(cdp=DEFAULT_CDP):
     try:
         items = requests.get(cdp.rstrip("/") + "/json/list", timeout=5).json()
     except Exception as exc:
-        raise BrowserError("Chrome не отвечает на %s. Нужен запуск с --remote-debugging-port=9222." % cdp)
+        raise BrowserError("Chrome не отвечает на %s. Нужен запуск с --remote-debugging-port=9222." % cdp) from exc
     return [{"id": t.get("id"), "title": t.get("title"), "url": t.get("url"), "type": t.get("type")}
             for t in items if t.get("type") == "page"]
 

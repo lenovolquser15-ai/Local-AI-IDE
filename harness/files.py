@@ -449,3 +449,114 @@ def search_files(cfg, query, limit=60, local_root=None):
                 if len(matches) >= limit:
                     return {"ok": True, "root": root, "matches": matches}
     return {"ok": True, "root": root, "matches": matches}
+
+
+def search_in_files(cfg, query, subdir="", max_results=120, case_sensitive=False, local_root=None):
+    """Full-text content search inside the editor root (skips binary & heavy folders)."""
+    q_raw = str(query or "").strip()
+    root, _rel, base_dir = _safe_path(cfg, subdir, expect="dir", local_root=local_root)
+    if not os.path.isdir(base_dir):
+        raise FilesError("Папка не найдена: %s" % subdir, 404)
+    if not q_raw:
+        return {"ok": True, "query": "", "root": root, "matches": [], "truncated": False, "files_scanned": 0}
+    max_results = max(1, min(300, int(max_results or 120)))
+    needle = q_raw if case_sensitive else q_raw.casefold()
+    skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv", "dist", "build", "_internal", ".pytest_cache", ".ruff_cache"}
+    matches = []
+    files_scanned = 0
+    truncated = False
+    for cur, dirs, fnames in os.walk(base_dir):
+        dirs[:] = [d for d in dirs if d not in skip_dirs and not d.startswith(".lh-")]
+        if _protected_path(os.path.realpath(cur)):
+            dirs[:] = []
+            continue
+        for fn in fnames:
+            full = os.path.join(cur, fn)
+            if os.path.islink(full) or _protected_path(os.path.realpath(full)):
+                continue
+            try:
+                sz = os.path.getsize(full)
+                if sz <= 0 or sz > 512 * 1024:
+                    continue
+                with open(full, "rb") as fh:
+                    raw = fh.read(512 * 1024)
+            except OSError:
+                continue
+            if b"\x00" in raw[:4096]:
+                continue
+            files_scanned += 1
+            text = raw.decode("utf-8", errors="replace")
+            rel = os.path.relpath(full, root).replace("\\", "/")
+            for lineno, line in enumerate(text.splitlines(), 1):
+                hay = line if case_sensitive else line.casefold()
+                col = hay.find(needle)
+                if col != -1:
+                    matches.append({
+                        "path": rel,
+                        "line": lineno,
+                        "col": col + 1,
+                        "text": line.strip()[:180],
+                    })
+                    if len(matches) >= max_results:
+                        truncated = True
+                        return {
+                            "ok": True,
+                            "query": q_raw,
+                            "root": root,
+                            "matches": matches,
+                            "truncated": truncated,
+                            "files_scanned": files_scanned,
+                        }
+    return {
+        "ok": True,
+        "query": q_raw,
+        "root": root,
+        "matches": matches,
+        "truncated": truncated,
+        "files_scanned": files_scanned,
+    }
+
+
+def quick_check_file(cfg, value, content=None, local_root=None):
+    """Run instant syntax validation on a Python or JSON file (from buffer or disk)."""
+    import ast
+    import json as _json
+
+    root, rel, target = _safe_path(cfg, value, expect="file", local_root=local_root)
+    if content is None:
+        if not os.path.isfile(target):
+            raise FilesError("Файл не найден: %s" % rel, 404)
+        with open(target, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    else:
+        text = str(content)
+    ext = os.path.splitext(rel)[1].lower()
+    if ext == ".py":
+        try:
+            ast.parse(text, filename=rel)
+            return {"ok": True, "valid": True, "lang": "python", "path": rel, "message": "Синтаксис Python корректен"}
+        except SyntaxError as exc:
+            return {
+                "ok": True,
+                "valid": False,
+                "lang": "python",
+                "path": rel,
+                "line": int(exc.lineno or 1),
+                "col": int(exc.offset or 1),
+                "message": f"SyntaxError (строка {exc.lineno or 1}): {exc.msg}",
+            }
+    if ext == ".json":
+        try:
+            _json.loads(text)
+            return {"ok": True, "valid": True, "lang": "json", "path": rel, "message": "JSON корректен"}
+        except _json.JSONDecodeError as exc:
+            return {
+                "ok": True,
+                "valid": False,
+                "lang": "json",
+                "path": rel,
+                "line": int(exc.lineno or 1),
+                "col": int(exc.colno or 1),
+                "message": f"JSONDecodeError (строка {exc.lineno}, кол. {exc.colno}): {exc.msg}",
+            }
+    return {"ok": True, "valid": True, "lang": ext.lstrip(".") or "text", "path": rel, "message": "Файл прочитан (авто-проверка синтаксиса для .py и .json)"}

@@ -288,6 +288,90 @@ def list_sessions(limit=None, query=""):
     return rows[:limit] if limit is not None else rows
 
 
+def _extract_msg_text(msg):
+    content = (msg or {}).get("content")
+    if isinstance(content, list):
+        return " ".join(str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+    return str(content or "")
+
+
+def search_sessions(query, limit=30):
+    """Full-text search across session titles, workspaces, and message bodies."""
+    q_raw = str(query or "").strip()
+    if not q_raw:
+        return {"ok": True, "query": "", "count": 0, "results": []}
+    q = q_raw.casefold()
+    limit = max(1, min(100, int(limit or 30)))
+    results = []
+    with LOCK:
+        sdir = _session_dir()
+        if not os.path.isdir(sdir):
+            return {"ok": True, "query": q_raw, "count": 0, "results": []}
+        for name in os.listdir(sdir):
+            if not name.endswith(".jsonl") or not valid_id(name[:-6]):
+                continue
+            sid = name[:-6]
+            path = os.path.join(sdir, name)
+            try:
+                stat = os.stat(path)
+                with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                    first_line = fh.readline()
+                    if not first_line:
+                        continue
+                    meta = json.loads(first_line)
+                    raw_title = (meta.get("title") or "").strip()
+                    title = raw_title or "Новый чат"
+                    ws = normalize_ws(meta.get("workspace") or "")
+                    ws_name = workspace_label(ws)
+                    title_hit = q in (title + " " + ws_name + " " + sid).casefold()
+                    match_count = 1 if title_hit else 0
+                    snippet = ""
+                    snippet_role = ""
+                    for line in fh:
+                        if not line.strip():
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except ValueError:
+                            continue
+                        if rec.get("t") != "msg":
+                            continue
+                        msg = rec.get("msg") or {}
+                        role = str(msg.get("role") or "")
+                        if role not in ("user", "assistant"):
+                            continue
+                        txt = _extract_msg_text(msg)
+                        low = txt.casefold()
+                        pos = low.find(q)
+                        if pos != -1:
+                            match_count += 1
+                            if not snippet:
+                                start = max(0, pos - 45)
+                                end = min(len(txt), pos + len(q_raw) + 75)
+                                piece = " ".join(txt[start:end].split())
+                                if start > 0:
+                                    piece = "…" + piece
+                                if end < len(txt):
+                                    piece = piece + "…"
+                                snippet = piece
+                                snippet_role = role
+            except (OSError, ValueError):
+                continue
+            if match_count > 0:
+                results.append({
+                    "id": sid,
+                    "title": title,
+                    "workspace": ws,
+                    "workspace_name": ws_name,
+                    "mtime": stat.st_mtime,
+                    "match_count": match_count,
+                    "snippet": snippet,
+                    "snippet_role": snippet_role,
+                })
+    results.sort(key=lambda r: (-int(r["match_count"]), -float(r["mtime"])))
+    return {"ok": True, "query": q_raw, "count": len(results), "results": results[:limit]}
+
+
 def export_markdown(sid):
     data = load(sid)
     if data is None:

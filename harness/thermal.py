@@ -139,7 +139,7 @@ def read_gpu_sensors(force=False):
                 proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=2.5, creationflags=NO_WINDOW)
                 if proc.returncode == 0 and proc.stdout:
                     parsed = json.loads(proc.stdout.decode("utf-8", "replace"))
-                    for card, vals in parsed.items():
+                    for _card, vals in parsed.items():
                         if isinstance(vals, dict):
                             for k, v in vals.items():
                                 if "Temperature" in k:

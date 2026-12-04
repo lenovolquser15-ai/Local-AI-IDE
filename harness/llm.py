@@ -551,28 +551,52 @@ class LLM:
     stats_cb = None
     reason_cb = None
 
+    @staticmethod
+    def _is_transient_llm_error(exc):
+        if isinstance(exc, (requests.ConnectionError, requests.Timeout)):
+            return True
+        msg = str(exc)
+        return any(code in msg for code in ("HTTP 502", "HTTP 503", "HTTP 504", "Bad Gateway", "Service Unavailable", "Gateway Timeout"))
+
     def complete(self, messages, tools=None, protocol="native", stream_cb=None, stats_cb=None,
                  reason_cb=None, stop=None):
         self.stream_cb = stream_cb
         self.stats_cb = stats_cb
         self.reason_cb = reason_cb
-        self.meter = SpeedMeter(stats_cb)
         self._active_response = None
         self._active_lock = threading.Lock()
         body = self._payload(messages, tools, True, protocol)
+        backoffs = (0.6, 1.4)
         try:
-            return self._post(body, True)
-        except LLMError as exc:
-            if stop is not None and stop.is_set():
-                raise LLMError("остановлено пользователем")
-            if "stream_options" in str(exc) and body.pop("stream_options", None):
+            for attempt in range(len(backoffs) + 1):
                 self.meter = SpeedMeter(stats_cb)
-                return self._post(body, True)
-            raise
-        except requests.RequestException as exc:
-            if stop is not None and stop.is_set():
-                raise LLMError("остановлено пользователем")
-            raise LLMError("сбой локального инференса: %s" % exc)
+                try:
+                    return self._post(body, True)
+                except LLMError as exc:
+                    if stop is not None and stop.is_set():
+                        raise LLMError("остановлено пользователем") from exc
+                    if "stream_options" in str(exc) and body.pop("stream_options", None):
+                        self.meter = SpeedMeter(stats_cb)
+                        return self._post(body, True)
+                    if attempt < len(backoffs) and self.meter.chars == 0 and self._is_transient_llm_error(exc):
+                        wait_s = backoffs[attempt]
+                        if stop is not None and stop.wait(wait_s):
+                            raise LLMError("остановлено пользователем") from exc
+                        if stop is None:
+                            time.sleep(wait_s)
+                        continue
+                    raise
+                except requests.RequestException as exc:
+                    if stop is not None and stop.is_set():
+                        raise LLMError("остановлено пользователем") from exc
+                    if attempt < len(backoffs) and self.meter.chars == 0 and self._is_transient_llm_error(exc):
+                        wait_s = backoffs[attempt]
+                        if stop is not None and stop.wait(wait_s):
+                            raise LLMError("остановлено пользователем") from exc
+                        if stop is None:
+                            time.sleep(wait_s)
+                        continue
+                    raise LLMError("сбой локального инференса: %s" % exc) from exc
         finally:
             with self._active_lock:
                 self._active_response = None

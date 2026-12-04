@@ -605,14 +605,24 @@ def request_restart():
     return True
 
 
+_MAX_POST_BYTES = 50 * 1024 * 1024
+
+
 def _json_response(handler, data, status=200, headers=None):
-    handler.send_response(status)
-    handler.send_header("Content-Type", "application/json; charset=utf-8")
-    handler.send_header("Cache-Control", "no-store")
-    for hk, hv in (headers or {}).items():
-        handler.send_header(hk, str(hv))
-    handler.end_headers()
-    handler.wfile.write(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+    raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    try:
+        handler.send_response(status)
+        handler.send_header("Content-Type", "application/json; charset=utf-8")
+        handler.send_header("Content-Length", str(len(raw)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("X-Content-Type-Options", "nosniff")
+        handler.send_header("Referrer-Policy", "no-referrer")
+        for hk, hv in (headers or {}).items():
+            handler.send_header(hk, str(hv))
+        handler.end_headers()
+        handler.wfile.write(raw)
+    except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+        pass
 
 
 _REMOTE_PAGE = """<!doctype html><html lang="ru"><meta charset="utf-8">
@@ -919,6 +929,50 @@ class Handler(BaseHTTPRequestHandler):
             _json_response(self, desktop.status())
             return
 
+        if path == "/api/sessions/search":
+            q_str = query.get("q", [""])[0]
+            try:
+                lim = int(query.get("limit", ["30"])[0])
+            except ValueError:
+                lim = 30
+            _json_response(self, session_mod.search_sessions(q_str, limit=lim))
+            return
+
+        if path == "/api/diagnostics":
+            cfg_d = load()
+            fmod = _freellmapi_module()
+            f_up = fmod._upstream_gateway_summary(cfg_d) if fmod else None
+            pl_raw = plugins.status()
+            pl_list = pl_raw.get("plugins") if isinstance(pl_raw, dict) else (pl_raw if isinstance(pl_raw, list) else [])
+            pl_list = [p for p in (pl_list or []) if isinstance(p, dict)]
+            _json_response(self, {
+                "ok": True,
+                "version": LOCALHARNESS,
+                "uptime_sec": int(time.time() - STARTED),
+                "python": sys.version.split()[0],
+                "platform": sys.platform,
+                "provider": cfg_d.get("provider"),
+                "model": cfg_d.get("model"),
+                "tool_profile": cfg_d.get("tool_profile"),
+                "tool_protocol": cfg_d.get("tool_protocol"),
+                "lan_access": bool(cfg_d.get("lan_access")),
+                "sessions_count": len(session_mod.list_sessions()),
+                "plugins_loaded": len([p for p in pl_list if p.get("enabled") and not p.get("error")]),
+                "plugins_errors": [
+                    {"file": p.get("file"), "error": p.get("error")}
+                    for p in pl_list if p.get("error")
+                ],
+                "freellmapi": {
+                    "enabled": bool(fmod),
+                    "keys_count": len(fmod._collect_entries(cfg_d)) if fmod else 0,
+                    "upstream_running": bool(f_up and f_up.get("running")),
+                    "upstream_ready": bool(f_up and f_up.get("ready")),
+                    "upstream_version": (f_up or {}).get("version", ""),
+                },
+                "memory_facts": len(mem_mod.list_facts()),
+            })
+            return
+
         if path == "/api/session/export":
             sid = query.get("session", [""])[0]
             text = session_mod.export_markdown(sid)
@@ -1186,6 +1240,25 @@ class Handler(BaseHTTPRequestHandler):
                 _json_response(self, {"ok": False, "error": str(exc)}, exc.status)
             return
 
+        if path == "/api/files/grep":
+            cfg = load()
+            if not files_mod.authorized(self.client_address[0], self.headers, cfg, write=False):
+                _json_response(self, {"ok": False, "error": "требуется код сопряжения редактора файлов"}, 401)
+                return
+            lroot = query.get("root", [""])[0] if files_mod.is_local(self.client_address[0]) else ""
+            case_s = query.get("case", ["0"])[0] in ("1", "true", "yes")
+            try:
+                _json_response(self, files_mod.search_in_files(
+                    cfg,
+                    query.get("q", [""])[0],
+                    subdir=query.get("path", [""])[0],
+                    case_sensitive=case_s,
+                    local_root=lroot or None,
+                ))
+            except files_mod.FilesError as exc:
+                _json_response(self, {"ok": False, "error": str(exc)}, exc.status)
+            return
+
         if path in ("/", "/index.html"):
             self.serve_file("webui/index.html", "text/html")
             return
@@ -1237,6 +1310,12 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", 0))
         except ValueError:
             length = 0
+        if length < 0:
+            _json_response(self, {"ok": False, "error": "некорректный Content-Length"}, 400)
+            return
+        if length > _MAX_POST_BYTES:
+            _json_response(self, {"ok": False, "error": "слишком большое тело запроса (макс. 50 МБ)"}, 413)
+            return
         try:
             body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
         except ValueError:
@@ -1347,6 +1426,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/files/mkdir": self.handle_files_mkdir,
             "/api/files/rename": self.handle_files_rename,
             "/api/files/delete": self.handle_files_delete,
+            "/api/files/check": self.handle_files_check,
         }
         if path == "/api/new":
             cfg = load()
@@ -2927,6 +3007,18 @@ class Handler(BaseHTTPRequestHandler):
         except files_mod.FilesError as exc:
             _json_response(self, {"ok": False, "error": str(exc)}, exc.status)
 
+    def handle_files_check(self, body):
+        cfg = load()
+        if not files_mod.authorized(self.client_address[0], self.headers, cfg, write=False):
+            _json_response(self, {"ok": False, "error": "требуется код сопряжения редактора файлов"}, 401)
+            return
+        lroot = str(body.get("root") or "").strip() if files_mod.is_local(self.client_address[0]) else ""
+        try:
+            content = body.get("content") if "content" in body else None
+            _json_response(self, files_mod.quick_check_file(cfg, body.get("path", ""), content=content, local_root=lroot or None))
+        except files_mod.FilesError as exc:
+            _json_response(self, {"ok": False, "error": str(exc)}, exc.status)
+
     def stream_events(self, sid, since):
         self.close_connection = True
         self.send_response(200)
@@ -2956,7 +3048,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             while True:
                 with run.cond:
-                    run.cond.wait_for(lambda: idx < len(run.events) or run.finished, timeout=1.0)
+                    run.cond.wait_for(lambda _i=idx: _i < len(run.events) or run.finished, timeout=1.0)
                     batch = run.events[idx:]
                     exhausted = run.finished and idx >= len(run.events)
                 if batch:
