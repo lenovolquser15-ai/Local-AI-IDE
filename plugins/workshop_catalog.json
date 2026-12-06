@@ -194,6 +194,31 @@
         "failover",
         "авторский"
       ]
+    },
+    {
+      "id": "click_qa",
+      "name": "click_qa",
+      "version": "1.0",
+      "author": "LocalHarness Core Team (Авторский)",
+      "desc": "Авторский плагин проверки проектов кликами без создания test.py: живой автопроклик интерфейса в Chrome/Edge через CDP (перехват JS-ошибок, Promise и HTTP 4xx/5xx), глубокий скан Python/JS/HTML/JSON строго в памяти и хирургический автофикс багов.",
+      "file": "click_qa.py",
+      "tools": [
+        "qa_full_check",
+        "qa_click_test",
+        "qa_scan_project",
+        "qa_autofix"
+      ],
+      "vt_status": "clean",
+      "vt_score": "0/72",
+      "sha256": "f82902421e5ccb4a30d5a828cb09734a6a1aa9e465bfb66cedc00dcbcbb4f139",
+      "tags": [
+        "тестирование",
+        "qa",
+        "клики",
+        "автофикс",
+        "без test.py",
+        "авторский"
+      ]
     }
   ]
 }

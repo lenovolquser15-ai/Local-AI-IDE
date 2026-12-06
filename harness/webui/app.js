@@ -1311,6 +1311,7 @@ function setView(name) {
   if ($('#viewSchedule')) $('#viewSchedule').hidden = name !== 'schedule';
   if ($('#viewTrain')) $('#viewTrain').hidden = name !== 'train';
   if ($('#viewFiles')) $('#viewFiles').hidden = name !== 'files';
+  if ($('#viewClickQA')) $('#viewClickQA').hidden = name !== 'clickqa';
   const composer = document.querySelector('.composer');
   if (composer) composer.style.display = chat ? '' : 'none';
   const quick = document.querySelector('.quick-controls');
@@ -1338,6 +1339,9 @@ function setView(name) {
   }
   if (name === 'files' && typeof refreshIdeFiles === 'function') {
     refreshIdeFiles();
+  }
+  if (name === 'clickqa' && typeof refreshClickQAStatus === 'function') {
+    refreshClickQAStatus();
   }
 }
 
@@ -9518,6 +9522,8 @@ function buildCommandPaletteItems() {
   const items = [
     { ico: '💬', title: 'Вкладка: Чат', sub: 'chat', run: () => setView('chat') },
     { ico: '📁', title: 'Вкладка: IDE Файлы', sub: 'files', run: () => setView('files') },
+    { ico: '🖱️', title: 'Вкладка: Click-QA (Проверка проекта кликами без test.py)', sub: 'clickqa', run: () => setView('clickqa') },
+    { ico: '🚀', title: 'Click-QA: Проверить весь проект кликами и исправить', sub: 'автофикс без test.py', run: () => { setView('clickqa'); setTimeout(() => $('#cqaRunFullBtn')?.click(), 80); } },
     { ico: '⚡', title: 'Вкладка: FreeLLMAPI', sub: 'бесплатные токены', run: () => setView('freellmapi') },
     { ico: '🧠', title: 'Вкладка: LM Studio', sub: 'модели / Vulkan', run: () => setView('lm') },
     { ico: '📊', title: 'Вкладка: Дашборд системы', sub: 'GPU / CPU / токены', run: () => setView('dashboard') },
@@ -9625,6 +9631,238 @@ async function copySystemDiagnostics() {
   }
 }
 $('#dashDiagBtn')?.addEventListener('click', copySystemDiagnostics);
+
+/* ---------- Click-QA Live Checker (Zero test.py) ---------- */
+let cqaBusy = false;
+let cqaLastBugs = [];
+let cqaDefaultPath = '';
+
+async function refreshClickQAStatus() {
+  try {
+    const st = await fetch('/api/click_qa/status').then((r) => r.json());
+    cqaDefaultPath = st.default_path || '';
+    const pathInp = $('#cqaPathInput');
+    if (pathInp && !pathInp.value.trim() && cqaDefaultPath) {
+      pathInp.value = cqaDefaultPath;
+    }
+    const badge = $('#cqaStatusBadge');
+    if (badge) {
+      if (!st.enabled) {
+        badge.textContent = '⚠️ Плагин click_qa выключен';
+        badge.classList.remove('ok');
+      } else {
+        const bTxt = st.browser_found ? '🌐 Браузер готов' : '⚠️ Браузер не найден';
+        const nTxt = st.node_found ? 'JS-чекер готов' : 'без Node';
+        badge.textContent = bTxt + ' · ' + nTxt + ' · test.py = 0';
+        badge.classList.toggle('ok', !!st.browser_found);
+      }
+    }
+    if (st.last_report && st.last_report.full && !cqaLastBugs.length) {
+      renderClickQAReport(st.last_report.full, 'full');
+    }
+  } catch (_err) {
+    // ignore background status error
+  }
+}
+
+async function openCqaBugLocation(relFile, lineNo) {
+  if (!relFile) return;
+  setView('files');
+  if (typeof openIdeFile === 'function') {
+    await openIdeFile(relFile);
+    if (lineNo && typeof jumpIdeToLine === 'function') {
+      setTimeout(() => jumpIdeToLine(Number(lineNo)), 80);
+    }
+  }
+}
+
+function renderClickQAReport(rep, action) {
+  if (!rep || typeof rep !== 'object') return;
+  const scannedObj = rep.files_scanned || {};
+  const totalFiles = scannedObj.total != null ? scannedObj.total : '—';
+  const clicksCount = rep.clicks_count != null ? rep.clicks_count : (Array.isArray(rep.clicks) ? rep.clicks.length : '—');
+  const bugsList = Array.isArray(rep.bugs) ? rep.bugs : (Array.isArray(rep.remaining_bugs) ? rep.remaining_bugs : []);
+  const initBugs = rep.bugs_found_initial != null ? rep.bugs_found_initial : (rep.bugs_before != null ? rep.bugs_before : bugsList.length);
+  const remBugs = rep.bugs_remaining != null ? rep.bugs_remaining : (rep.bugs_after != null ? rep.bugs_after : bugsList.length);
+  const fixesCount = rep.fixes_applied != null ? rep.fixes_applied : 0;
+  const createdTests = Array.isArray(rep.created_test_files) ? rep.created_test_files.length : 0;
+
+  cqaLastBugs = bugsList;
+  if ($('#cqaSumFiles')) $('#cqaSumFiles').textContent = String(totalFiles);
+  if ($('#cqaSumClicks')) $('#cqaSumClicks').textContent = String(clicksCount);
+  if ($('#cqaSumBugs')) $('#cqaSumBugs').textContent = action === 'full' || action === 'autofix' ? (initBugs + ' → ' + remBugs) : String(remBugs);
+  if ($('#cqaSumFixes')) $('#cqaSumFixes').textContent = String(fixesCount);
+  if ($('#cqaSumZeroTest')) $('#cqaSumZeroTest').textContent = createdTests === 0 ? '0 ✓' : String(createdTests);
+  if ($('#cqaSendChatBtn')) $('#cqaSendChatBtn').disabled = bugsList.length === 0;
+
+  const fixesCard = $('#cqaFixesCard');
+  const fixesListEl = $('#cqaFixesList');
+  const fixesArr = Array.isArray(rep.fixes) ? rep.fixes : [];
+  if (fixesCard && fixesListEl) {
+    fixesCard.hidden = fixesArr.length === 0;
+    fixesListEl.innerHTML = '';
+    fixesArr.forEach((fx) => {
+      const d = document.createElement('div');
+      d.className = 'cqa-fix-item';
+      d.innerHTML = '<strong>' + esc(fx.file || '') + '</strong> — ' + esc(fx.reason || 'Исправлено');
+      fixesListEl.appendChild(d);
+    });
+  }
+
+  const bugsBadge = $('#cqaBugsCountBadge');
+  const bugsBody = $('#cqaBugsBody');
+  if (bugsBadge) bugsBadge.textContent = String(bugsList.length);
+  if (bugsBody) {
+    bugsBody.innerHTML = '';
+    if (!bugsList.length) {
+      bugsBody.innerHTML = '<div class="cqa-empty">🎉 Ошибок и багов не обнаружено! Все клики и проверки в памяти прошли чисто, создано 0 файлов <code>test.py</code>.</div>';
+    } else {
+      bugsList.forEach((b) => {
+        const card = document.createElement('div');
+        card.className = 'cqa-bug-item';
+        const sev = String(b.severity || 'medium').toLowerCase();
+        const top = document.createElement('div');
+        top.className = 'cqa-bug-top';
+        const sevSpan = document.createElement('span');
+        sevSpan.className = 'cqa-sev ' + esc(sev);
+        sevSpan.textContent = sev;
+        top.appendChild(sevSpan);
+
+        if (b.file) {
+          const linkBtn = document.createElement('button');
+          linkBtn.type = 'button';
+          linkBtn.className = 'cqa-file-link';
+          const locTxt = b.file + (b.line ? ':' + b.line : '');
+          linkBtn.textContent = locTxt;
+          linkBtn.title = 'Открыть файл в IDE-редакторе на этой строке';
+          linkBtn.onclick = () => openCqaBugLocation(b.file, b.line || 1);
+          top.appendChild(linkBtn);
+        }
+        if (b.triggered_by) {
+          const trig = document.createElement('span');
+          trig.className = 'page-sub';
+          trig.textContent = '· ' + b.triggered_by;
+          top.appendChild(trig);
+        }
+        card.appendChild(top);
+
+        const titleDiv = document.createElement('div');
+        titleDiv.className = 'cqa-bug-title';
+        titleDiv.textContent = b.title || b.category || 'Ошибка';
+        card.appendChild(titleDiv);
+
+        if (b.detail) {
+          const detDiv = document.createElement('div');
+          detDiv.className = 'cqa-bug-detail';
+          detDiv.textContent = b.detail;
+          card.appendChild(detDiv);
+        }
+        bugsBody.appendChild(card);
+      });
+    }
+  }
+
+  const clicksArr = Array.isArray(rep.clicks) ? rep.clicks : [];
+  const clicksBadge = $('#cqaClicksCountBadge');
+  const clicksBody = $('#cqaClicksBody');
+  if (clicksBadge && (action === 'full' || action === 'click')) {
+    clicksBadge.textContent = String(clicksArr.length);
+  }
+  if (clicksBody && (action === 'full' || action === 'click')) {
+    clicksBody.innerHTML = '';
+    if (!clicksArr.length) {
+      clicksBody.innerHTML = '<div class="cqa-empty">' + esc(rep.note || rep.error || 'Элементов для проклика не найдено или в проекте нет веб-страницы.') + '</div>';
+    } else {
+      clicksArr.forEach((c, idx) => {
+        const row = document.createElement('div');
+        row.className = 'cqa-click-item' + (c.ok ? '' : ' bad');
+        const left = document.createElement('div');
+        left.innerHTML = '<strong>#' + (idx + 1) + '</strong> <code>' + esc(c.sig || c.selector || '') + '</code> ' + esc(c.label && c.label !== c.sig ? '— ' + c.label : '');
+        if (Array.isArray(c.issues) && c.issues.length) {
+          const iss = document.createElement('div');
+          iss.className = 'cqa-bug-detail';
+          iss.style.color = 'var(--fail)';
+          iss.textContent = c.issues.join(' | ');
+          left.appendChild(iss);
+        }
+        const right = document.createElement('span');
+        right.textContent = c.ok ? '✅ OK' : '❌ Сбой';
+        row.appendChild(left);
+        row.appendChild(right);
+        clicksBody.appendChild(row);
+      });
+    }
+  }
+}
+
+async function runClickQAAction(action) {
+  if (cqaBusy) return;
+  cqaBusy = true;
+  const banner = $('#cqaRunBanner');
+  const btns = ['#cqaRunFullBtn', '#cqaRunClickBtn', '#cqaRunScanBtn', '#cqaRunFixBtn'].map((s) => $(s)).filter(Boolean);
+  btns.forEach((b) => { b.disabled = true; });
+  const showWin = !!$('#cqaShowBrowserChk')?.checked;
+  if (banner) {
+    banner.hidden = false;
+    banner.textContent = showWin && (action === 'full' || action === 'click')
+      ? '⏳ Запущен живой браузер: прокликиваем вкладки и кнопки проекта и проверяем код в памяти (без создания test.py)…'
+      : '⏳ Выполняется проверка проекта и автофикс в памяти (без создания test.py)…';
+  }
+  try {
+    const payload = {
+      action,
+      path: ($('#cqaPathInput')?.value || '').trim(),
+      url: ($('#cqaUrlInput')?.value || '').trim(),
+      headless: !showWin,
+      max_clicks: Number($('#cqaMaxClicksInput')?.value || 55),
+      auto_fix: !!$('#cqaAutoFixChk')?.checked,
+      use_ai: !!$('#cqaUseAiChk')?.checked,
+    };
+    const resp = await fetch('/api/click_qa/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json();
+    if (!data.ok) {
+      pushNotice('Click-QA: ' + (data.error || 'ошибка выполнения'), 'bad');
+    } else {
+      renderClickQAReport(data, action);
+      const sec = ((data.duration_ms || 0) / 1000).toFixed(1);
+      pushNotice('Click-QA завершён за ' + sec + ' сек (создано test.py: 0)', 'ok');
+    }
+  } catch (err) {
+    pushNotice('Ошибка Click-QA: ' + (err.message || err), 'bad');
+  } finally {
+    cqaBusy = false;
+    btns.forEach((b) => { b.disabled = false; });
+    if (banner) banner.hidden = true;
+  }
+}
+
+$('#cqaUseWsBtn')?.addEventListener('click', () => {
+  const ws = (stateCache && stateCache.config && stateCache.config.workspace) || cqaDefaultPath || '';
+  if ($('#cqaPathInput') && ws) $('#cqaPathInput').value = ws;
+});
+$('#cqaRunFullBtn')?.addEventListener('click', () => runClickQAAction('full'));
+$('#cqaRunClickBtn')?.addEventListener('click', () => runClickQAAction('click'));
+$('#cqaRunScanBtn')?.addEventListener('click', () => runClickQAAction('scan'));
+$('#cqaRunFixBtn')?.addEventListener('click', () => runClickQAAction('autofix'));
+$('#cqaSendChatBtn')?.addEventListener('click', () => {
+  if (!cqaLastBugs.length) return;
+  const summary = cqaLastBugs.slice(0, 12).map((b, i) => (
+    (i + 1) + '. [' + (b.severity || 'bug') + '] ' + (b.file ? b.file + (b.line ? ':' + b.line : '') + ' — ' : '') + (b.title || '')
+  )).join('\n');
+  const promptTxt = (
+    'Исправь следующие баги, найденные плагином Click-QA (НЕ создавай файлы test.py — после правок перепроверь проект через qa_full_check):\n\n' + summary
+  );
+  setView('chat');
+  const inp = $('#input');
+  if (inp) {
+    inp.value = promptTxt;
+    inp.focus();
+  }
+});
 
 (async function boot() {
   if (localStorage.getItem('lh.rail') === '1') app.classList.add('rail');

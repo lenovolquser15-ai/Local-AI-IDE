@@ -388,6 +388,17 @@ def _freellmapi_module():
     return mod
 
 
+def _click_qa_module():
+    mod = plugins.get_module("click_qa")
+    if mod is None:
+        try:
+            plugins.scan()
+            mod = plugins.get_module("click_qa")
+        except Exception:
+            mod = None
+    return mod
+
+
 def provider_status(cfg):
     """Модели для выпадающего списка: API + скачанные на диск (JIT загрузит их по запросу)."""
     client = llm_mod.LLM(cfg)
@@ -1118,6 +1129,36 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
 
+        if path == "/api/click_qa/status":
+            mod = _click_qa_module()
+            cfg_now = load()
+            default_dir = _active_workspace(cfg_now) or ROOT
+            if not mod:
+                _json_response(self, {
+                    "ok": True,
+                    "enabled": False,
+                    "browser_found": False,
+                    "browser_path": "",
+                    "node_found": False,
+                    "default_path": default_dir,
+                    "last_report": {},
+                })
+                return
+            b_path = mod._find_browser_bin()
+            n_path = mod._find_node_bin()
+            _json_response(self, {
+                "ok": True,
+                "enabled": True,
+                "browser_found": bool(b_path),
+                "browser_path": b_path,
+                "node_found": bool(n_path),
+                "node_path": n_path,
+                "default_path": default_dir,
+                "settings": mod._plugin_settings(cfg_now),
+                "last_report": mod.get_last_report(),
+            })
+            return
+
         if path == "/api/freellmapi/usage":
             mod = _freellmapi_module()
             if not mod:
@@ -1567,6 +1608,30 @@ class Handler(BaseHTTPRequestHandler):
                 "total_keys": added.get("total_keys"),
                 "error": added.get("error"),
             }, 200 if added.get("ok") else 400)
+            return
+        if path == "/api/click_qa/run":
+            mod = _click_qa_module()
+            if not mod:
+                _json_response(self, {"ok": False, "error": "Плагин click_qa отключён или не установлен"}, 404)
+                return
+            cfg = load()
+            action = str(body.get("action") or "full").strip().lower()
+            call_args = {}
+            for k in ("path", "url", "headless", "max_clicks", "click_delay_ms", "auto_fix", "use_ai", "allow_destructive"):
+                if k in body and body[k] is not None:
+                    call_args[k] = body[k]
+            if action == "click":
+                res = mod._tool_click_test(cfg, call_args)
+            elif action == "scan":
+                res = mod._tool_scan_project(cfg, call_args)
+            elif action == "autofix":
+                res = mod._tool_autofix(cfg, call_args)
+            else:
+                action = "full"
+                res = mod._tool_full_check(cfg, call_args)
+            if isinstance(res, dict):
+                res.setdefault("action", action)
+            _json_response(self, res, 200 if (isinstance(res, dict) and res.get("ok")) else 400)
             return
         if path == "/api/provider/start":
             try:

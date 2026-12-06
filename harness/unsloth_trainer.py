@@ -272,7 +272,7 @@ def detect_cuda_wheel_index():
         hip = shutil.which("hipInfo.exe")
         if hip:
             try:
-                r = subprocess.run([hip], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, creationflags=NO_WINDOW)
+                r = subprocess.run([hip], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, creationflags=NO_WINDOW)
                 if "device#" in r.stdout or "Name:" in r.stdout:
                     return {"vendor": "amd", "cuda_version": "ROCm", "index": "rocm6.2", "url": "https://download.pytorch.org/whl/nightly/rocm6.2"}
             except Exception:
@@ -280,7 +280,7 @@ def detect_cuda_wheel_index():
     smi = shutil.which("nvidia-smi") or shutil.which("nvidia-smi.exe")
     if smi:
         try:
-            r = subprocess.run([smi], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, creationflags=NO_WINDOW)
+            r = subprocess.run([smi], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, creationflags=NO_WINDOW)
             out = r.stdout or ""
             # Newer NVIDIA drivers (e.g. 617+ on RTX 50-series) print "CUDA UMD Version: 13.4" instead of "CUDA Version: 12.8"
             m = re.search(r"CUDA(?:\s+\w+)*\s*Version:\s*([0-9]+\.[0-9]+)", out, re.IGNORECASE)

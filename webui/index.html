@@ -129,6 +129,7 @@
     <nav class="views" id="views">
       <button class="view-tab active" id="tabChat" data-view="chat">Чат</button>
       <button class="view-tab" id="tabFiles" data-view="files">📁 Файлы</button>
+      <button class="view-tab" id="tabClickQA" data-view="clickqa">🖱️ Click-QA</button>
       <button class="view-tab" id="tabPlugins" data-view="plugins">Плагины</button>
       <button class="view-tab" id="tabLM" data-view="lm">LM Studio</button>
       <button class="view-tab" id="tabFreeLLM" data-view="freellmapi">⚡ FreeLLMAPI</button>
@@ -1248,6 +1249,113 @@
             <div class="ide-editor-stage">
               <div id="filesLineNums" class="ide-line-nums" aria-hidden="true">1</div>
               <textarea id="filesEditorArea" class="ide-textarea" spellcheck="false" placeholder="Откройте любой текстовый файл на ПК слева или создайте новый (+📄)…" disabled></textarea>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="viewClickQA" class="pageview" hidden>
+      <div class="page-inner cqa-page">
+        <div class="page-head">
+          <div class="page-head-text">
+            <div class="page-title">🖱️ Click-QA — Проверка всего проекта кликами (без test.py)</div>
+            <div class="page-sub">Реальный браузер прокликивает вкладки и кнопки, ловит JS/HTTP-сбои, сканирует Python/JS/HTML/JSON строго в памяти и исправляет баги без единого файла <code>test.py</code>.</div>
+          </div>
+          <span class="grow"></span>
+          <span id="cqaStatusBadge" class="cqa-env-badge">Проверка окружения…</span>
+        </div>
+
+        <div class="cqa-controls-card">
+          <div class="cqa-form-grid">
+            <div class="cqa-field-col">
+              <label class="cqa-label" for="cqaPathInput">Папка проверяемого проекта</label>
+              <div class="urlrow">
+                <input id="cqaPathInput" class="field grow" type="text" placeholder="По умолчанию: активное рабочее пространство или корень проекта">
+                <button id="cqaUseWsBtn" class="ghost small-btn" type="button" title="Подставить текущую папку рабочего пространства">📌 Активная папка</button>
+              </div>
+            </div>
+            <div class="cqa-field-col">
+              <label class="cqa-label" for="cqaUrlInput">URL веб-интерфейса (необязательно)</label>
+              <div class="urlrow">
+                <input id="cqaUrlInput" class="field grow" type="text" placeholder="Авто (встроенный сервер или запущенный localhost)">
+                <input id="cqaMaxClicksInput" class="field cqa-max-input" type="number" min="5" max="250" value="55" title="Максимум кликов за прогон">
+              </div>
+            </div>
+          </div>
+
+          <div class="cqa-toggles-row">
+            <label class="check-pill" title="Открыть реальное окно Chrome/Edge, чтобы своими глазами видеть живые клики по проекту">
+              <input type="checkbox" id="cqaShowBrowserChk">
+              <span>👁 Показать живые клики в окне браузера</span>
+            </label>
+            <label class="check-pill" title="Автоматически исправлять детерминированные баги (JSON, мутабельные аргументы Python, ложные assert-кортежи, TabError) и перепроверять">
+              <input type="checkbox" id="cqaAutoFixChk" checked>
+              <span>🛠 Автоисправление багов</span>
+            </label>
+            <label class="check-pill" title="Разрешить подключённой LLM хирургически патчить сложные баги с проверкой синтаксиса в памяти">
+              <input type="checkbox" id="cqaUseAiChk">
+              <span>🤖 Хирургический AI-патч</span>
+            </label>
+          </div>
+
+          <div class="cqa-actions-row">
+            <button id="cqaRunFullBtn" class="primary cqa-main-btn" type="button">🖱️ Проверить весь проект кликами и исправить</button>
+            <button id="cqaRunClickBtn" class="ghost" type="button">🖱️ Только проклик UI</button>
+            <button id="cqaRunScanBtn" class="ghost" type="button">🔍 Только скан кода</button>
+            <button id="cqaRunFixBtn" class="ghost" type="button">🔧 Исправить найденное</button>
+            <button id="cqaSendChatBtn" class="ghost" type="button" disabled title="Отправить оставшиеся сложные баги агенту в чат для глубокого исправления">💬 Доисправить в чате</button>
+          </div>
+
+          <div id="cqaRunBanner" class="cqa-run-banner" hidden></div>
+        </div>
+
+        <div class="cqa-kpi-grid">
+          <div class="cqa-kpi-card">
+            <div class="cqa-kpi-val" id="cqaSumFiles">—</div>
+            <div class="cqa-kpi-lbl">Файлов проверено в памяти</div>
+          </div>
+          <div class="cqa-kpi-card">
+            <div class="cqa-kpi-val" id="cqaSumClicks">—</div>
+            <div class="cqa-kpi-lbl">Живых кликов по UI</div>
+          </div>
+          <div class="cqa-kpi-card">
+            <div class="cqa-kpi-val" id="cqaSumBugs">—</div>
+            <div class="cqa-kpi-lbl">Найдено / Осталось багов</div>
+          </div>
+          <div class="cqa-kpi-card">
+            <div class="cqa-kpi-val" id="cqaSumFixes">—</div>
+            <div class="cqa-kpi-lbl">Исправлено автоматически</div>
+          </div>
+          <div class="cqa-kpi-card cqa-kpi-zero">
+            <div class="cqa-kpi-val" id="cqaSumZeroTest">0 ✓</div>
+            <div class="cqa-kpi-lbl">Создано файлов test.py</div>
+          </div>
+        </div>
+
+        <div id="cqaFixesCard" class="cqa-fixes-card" hidden>
+          <div class="cqa-panel-title">✅ Применённые автоисправления</div>
+          <div id="cqaFixesList" class="cqa-fixes-list"></div>
+        </div>
+
+        <div class="cqa-results-grid">
+          <div class="cqa-panel">
+            <div class="cqa-panel-head">
+              <span class="cqa-panel-title">🐛 Найденные баги и сбои</span>
+              <span id="cqaBugsCountBadge" class="cqa-count-pill">0</span>
+            </div>
+            <div id="cqaBugsBody" class="cqa-list-body">
+              <div class="cqa-empty">Нажмите «🖱️ Проверить весь проект кликами и исправить», чтобы запустить живой проклик и анализ кода без создания <code>test.py</code>.</div>
+            </div>
+          </div>
+
+          <div class="cqa-panel">
+            <div class="cqa-panel-head">
+              <span class="cqa-panel-title">🖱️ Журнал кликов браузера</span>
+              <span id="cqaClicksCountBadge" class="cqa-count-pill">0</span>
+            </div>
+            <div id="cqaClicksBody" class="cqa-list-body">
+              <div class="cqa-empty">Здесь появится каждый кликнутый элемент интерфейса (вкладки, кнопки, переключатели) и статус реакции страницы.</div>
             </div>
           </div>
         </div>
