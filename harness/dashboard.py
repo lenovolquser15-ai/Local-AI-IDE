@@ -162,6 +162,10 @@ def start():
         _STOP.clear()
         if not _STARTED_AT:
             _STARTED_AT = time.time()
+        try:
+            thermal_mod.start_sensor_stream(interval_ms=int(_INTERVAL * 1000))
+        except Exception:
+            pass
         _THREAD = threading.Thread(target=_loop, daemon=True, name="dashboard-collect")
         _THREAD.start()
 
@@ -169,6 +173,10 @@ def start():
 def stop():
     global _THREAD
     _STOP.set()
+    try:
+        thermal_mod.stop_sensor_stream()
+    except Exception:
+        pass
     with _LOCK:
         t = _THREAD
     if t is not None:

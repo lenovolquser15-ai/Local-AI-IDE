@@ -15,6 +15,140 @@ _THERMAL_CACHE = {
     "simulated_temp": None,
 }
 _THERMAL_TTL = 1.0  # Cache duration for sensor queries
+_SENSOR_QUERY_LOCK = threading.Lock()
+_SMI_PATH = shutil.which("nvidia-smi") or shutil.which("nvidia-smi.exe") or ""
+_SMI_STREAM = {"proc": None, "thread": None, "stop": threading.Event(), "lock": threading.Lock()}
+
+
+def _parse_smi_csv_line(line):
+    parts = [p.strip() for p in line.split(",")]
+    if len(parts) < 2:
+        return None
+    row = {
+        "has_gpu": True,
+        "gpu_name": parts[0],
+        "temp_c": None,
+        "utilization_pct": None,
+        "vram_used_mb": 0.0,
+        "vram_total_mb": 0.0,
+        "fan_speed": None,
+        "power_w": None,
+        "simulated": False,
+    }
+    try:
+        row["temp_c"] = int(float(parts[1]))
+    except (ValueError, TypeError):
+        pass
+    if len(parts) >= 3:
+        try:
+            row["utilization_pct"] = int(float(parts[2]))
+        except (ValueError, TypeError):
+            pass
+    if len(parts) >= 5:
+        try:
+            row["vram_used_mb"] = round(float(parts[3]), 1)
+            row["vram_total_mb"] = round(float(parts[4]), 1)
+        except (ValueError, TypeError):
+            pass
+    if len(parts) >= 6:
+        fan_raw = parts[5].strip()
+        if fan_raw and not fan_raw.startswith("[") and "N/A" not in fan_raw:
+            try:
+                row["fan_speed"] = int(float(fan_raw))
+            except (ValueError, TypeError):
+                row["fan_speed"] = fan_raw
+    if len(parts) >= 7:
+        pwr_raw = parts[6].strip()
+        if pwr_raw and not pwr_raw.startswith("[") and "N/A" not in pwr_raw:
+            try:
+                row["power_w"] = round(float(pwr_raw), 1)
+            except (ValueError, TypeError):
+                pass
+    return row
+
+
+def start_sensor_stream(interval_ms=2000):
+    """Keep a single persistent `nvidia-smi --loop-ms` reader alive so telemetry causes 0 process spawns."""
+    smi = _SMI_PATH or shutil.which("nvidia-smi") or shutil.which("nvidia-smi.exe")
+    if not smi:
+        return False
+    with _SMI_STREAM["lock"]:
+        t = _SMI_STREAM["thread"]
+        if t is not None and t.is_alive():
+            return True
+        _SMI_STREAM["stop"].clear()
+
+        def _reader():
+            cmd = [
+                smi,
+                "--query-gpu=name,temperature.gpu,utilization.gpu,memory.used,memory.total,fan.speed,power.draw",
+                "--format=csv,noheader,nounits",
+                f"--loop-ms={max(500, int(interval_ms))}",
+            ]
+            while not _SMI_STREAM["stop"].is_set():
+                proc = None
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        bufsize=1,
+                        creationflags=NO_WINDOW,
+                    )
+                    with _SMI_STREAM["lock"]:
+                        _SMI_STREAM["proc"] = proc
+                    for raw_ln in proc.stdout:
+                        if _SMI_STREAM["stop"].is_set():
+                            break
+                        ln = raw_ln.strip()
+                        if not ln:
+                            continue
+                        row = _parse_smi_csv_line(ln)
+                        if row is not None:
+                            with _THERMAL_CACHE["lock"]:
+                                cur = _THERMAL_CACHE["value"]
+                                if cur is None or not cur.get("has_gpu") or row["vram_total_mb"] >= cur.get("vram_total_mb", 0):
+                                    _THERMAL_CACHE["value"] = row
+                                    _THERMAL_CACHE["at"] = time.monotonic()
+                except Exception:
+                    pass
+                finally:
+                    if proc is not None and proc.poll() is None:
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                if not _SMI_STREAM["stop"].is_set():
+                    _SMI_STREAM["stop"].wait(3.0)
+
+        th = threading.Thread(target=_reader, daemon=True, name="nvidia-smi-stream")
+        _SMI_STREAM["thread"] = th
+        th.start()
+        return True
+
+
+def stop_sensor_stream():
+    _SMI_STREAM["stop"].set()
+    with _SMI_STREAM["lock"]:
+        proc = _SMI_STREAM["proc"]
+        _SMI_STREAM["proc"] = None
+        th = _SMI_STREAM["thread"]
+        _SMI_STREAM["thread"] = None
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    if th is not None:
+        th.join(timeout=1.5)
 
 _COOLDOWN_STATE = {
     "active": False,
@@ -42,16 +176,40 @@ def get_simulated_temp():
 
 def read_gpu_sensors(force=False):
     """Queries hardware sensors (nvidia-smi or fallbacks) with thread-safe caching."""
-    now = time.monotonic()
     with _THERMAL_CACHE["lock"]:
-        if not force and _THERMAL_CACHE["value"] and (now - _THERMAL_CACHE["at"]) < _THERMAL_TTL:
-            res = dict(_THERMAL_CACHE["value"])
-            sim = _THERMAL_CACHE["simulated_temp"]
-            if sim is not None:
-                res["temp_c"] = sim
-                res["simulated"] = True
-            return res
+        if (not force and _THERMAL_CACHE["value"] is not None
+                and time.monotonic() - _THERMAL_CACHE["at"] < _THERMAL_TTL):
+            return _sensor_snapshot()
 
+    # Dashboard, token streaming and HTTP status requests share one sensor query.
+    # Recheck after waiting: another thread may have already refreshed the cache.
+    with _SENSOR_QUERY_LOCK:
+        with _THERMAL_CACHE["lock"]:
+            if (not force and _THERMAL_CACHE["value"] is not None
+                    and time.monotonic() - _THERMAL_CACHE["at"] < _THERMAL_TTL):
+                return _sensor_snapshot()
+        data = _query_gpu_sensors()
+        with _THERMAL_CACHE["lock"]:
+            _THERMAL_CACHE["value"] = data
+            _THERMAL_CACHE["at"] = time.monotonic()
+            return _sensor_snapshot()
+
+
+def _sensor_snapshot():
+    """Copy cached values with the simulation override; caller holds the cache lock."""
+    data = dict(_THERMAL_CACHE["value"])
+    sim = _THERMAL_CACHE["simulated_temp"]
+    if sim is not None:
+        data["temp_c"] = sim
+        data["simulated"] = True
+        if not data["has_gpu"]:
+            data["has_gpu"] = True
+            data["gpu_name"] = "Simulated GPU"
+    return data
+
+
+def _query_gpu_sensors():
+    """Run hardware tools once; synchronization and simulation are handled above."""
     data = {
         "has_gpu": False,
         "gpu_name": "",
@@ -152,17 +310,6 @@ def read_gpu_sensors(force=False):
                                         pass
             except Exception:
                 pass
-
-    with _THERMAL_CACHE["lock"]:
-        _THERMAL_CACHE["value"] = dict(data)
-        _THERMAL_CACHE["at"] = now
-        sim = _THERMAL_CACHE["simulated_temp"]
-        if sim is not None:
-            data["temp_c"] = sim
-            data["simulated"] = True
-            if not data["has_gpu"]:
-                data["has_gpu"] = True
-                data["gpu_name"] = "Simulated GPU"
 
     return data
 

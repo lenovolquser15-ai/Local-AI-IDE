@@ -23,7 +23,8 @@ DEFAULTS = {
             "label": "Ollama",
             "base_url": "http://127.0.0.1:11434/v1",
             "api_key": "ollama",
-            "autostart": False,
+            "autostart": True,
+            "exe": os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Ollama", "ollama.exe"),
         },
         "strata": {
             "label": "Strata (MoE Engine)",
@@ -59,6 +60,10 @@ DEFAULTS = {
     "lms_cpu_cap_pct": 50,
     "lms_runtime": "",
     "lms_ttl": 0,
+    "ollama_flash_attention": True,
+    "ollama_kv_cache_type": "q8_0",
+    "ollama_num_parallel": 1,
+    "ollama_keep_alive": "15m",
     "tool_profile": "full",
     "system_prompt": "",
     "ssh_profiles": {},
@@ -185,14 +190,67 @@ def _merge(base, override):
             out[k] = v
     return out
 
+
+_CFG_CACHE = {
+    "key": None,
+    "cfg": None,
+    "verified_dirs": set(),
+}
+
+
+def _clone_cfg(d):
+    """Fast recursive dict/list clone (~10x faster than generic copy.deepcopy)."""
+    out = {}
+    for k, v in d.items():
+        if isinstance(v, dict):
+            out[k] = _clone_cfg(v)
+        elif isinstance(v, list):
+            out[k] = [_clone_cfg(x) if isinstance(x, dict) else x for x in v]
+        else:
+            out[k] = v
+    return out
+
+
+def _ensure_dir_once(path):
+    if not path:
+        return
+    if path in _CFG_CACHE["verified_dirs"] and os.path.isdir(path):
+        return
+    os.makedirs(path, exist_ok=True)
+    _CFG_CACHE["verified_dirs"].add(path)
+
+
+def invalidate_cache():
+    with LOCK:
+        _CFG_CACHE["key"] = None
+        _CFG_CACHE["cfg"] = None
+
+
 def load():
     d_dir = data_dir()
     s_dir = session_dir()
     c_path = config_path()
-    os.makedirs(d_dir, exist_ok=True)
-    os.makedirs(s_dir, exist_ok=True)
+    _ensure_dir_once(d_dir)
+    _ensure_dir_once(s_dir)
+
+    mtime_ns = -1
+    fsize = -1
+    try:
+        st = os.stat(c_path)
+        mtime_ns = st.st_mtime_ns
+        fsize = st.st_size
+    except OSError:
+        pass
+
+    cache_key = (c_path, d_dir, s_dir, mtime_ns, fsize)
+    with LOCK:
+        if _CFG_CACHE["key"] == cache_key and _CFG_CACHE["cfg"] is not None:
+            cached = _clone_cfg(_CFG_CACHE["cfg"])
+            _ensure_dir_once(cached.get("workspace"))
+            return cached
+
     raw = {}
-    if os.path.exists(c_path):
+    if mtime_ns >= 0:
         try:
             with open(c_path, 'r', encoding='utf-8') as fh:
                 raw = json.load(fh)
@@ -204,8 +262,12 @@ def load():
     cfg["max_tokens"] = as_int(cfg.get("max_tokens"), DEFAULTS["max_tokens"], MAX_TOKENS_MIN, MAX_TOKENS_MAX)
     workspace = cfg.get('workspace') or os.path.join(ROOT, 'work')
     cfg['workspace'] = workspace
-    os.makedirs(workspace, exist_ok=True)
+    _ensure_dir_once(workspace)
+    with LOCK:
+        _CFG_CACHE["key"] = cache_key
+        _CFG_CACHE["cfg"] = _clone_cfg(cfg)
     return cfg
+
 
 def save(cfg):
     c_path = config_path()
@@ -213,4 +275,6 @@ def save(cfg):
     with LOCK:
         with open(c_path, 'w', encoding='utf-8') as fh:
             json.dump(cfg, fh, ensure_ascii=False, indent=2)
+        _CFG_CACHE["key"] = None
+        _CFG_CACHE["cfg"] = None
 

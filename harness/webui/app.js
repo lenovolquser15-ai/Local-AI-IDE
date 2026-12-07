@@ -1708,7 +1708,17 @@ function renderModelMenu(st) {
   if (typeof renderFreeModelMenu === 'function') renderFreeModelMenu(st);
 }
 
+let _refreshStateInflight = null;
+
 async function refreshState() {
+  if (_refreshStateInflight) return _refreshStateInflight;
+  _refreshStateInflight = _doRefreshState().finally(() => {
+    _refreshStateInflight = null;
+  });
+  return _refreshStateInflight;
+}
+
+async function _doRefreshState() {
   const st = await api('/api/state');
   stateCache = st;
   const ps = st.provider_status || {};
@@ -3590,6 +3600,9 @@ function renderJob(job) {
 
 let lmJobWasRunning = false;
 async function refreshLM() {
+  if (typeof refreshOllamaPanel === 'function') {
+    refreshOllamaPanel();
+  }
   try {
     const data = await api('/api/lms/state');
     renderLM(data);
@@ -4626,7 +4639,7 @@ function stopThermalModalTimer() {
 async function refreshThermalLive() {
   if (document.hidden) return;
   try {
-    const th = await api('/api/thermal/status?force=1');
+    const th = await api('/api/thermal/status?force=0');
     if (th) renderThermalState(th);
   } catch (e) {}
 }
@@ -9525,7 +9538,8 @@ function buildCommandPaletteItems() {
     { ico: '🖱️', title: 'Вкладка: Click-QA (Проверка проекта кликами без test.py)', sub: 'clickqa', run: () => setView('clickqa') },
     { ico: '🚀', title: 'Click-QA: Проверить весь проект кликами и исправить', sub: 'автофикс без test.py', run: () => { setView('clickqa'); setTimeout(() => $('#cqaRunFullBtn')?.click(), 80); } },
     { ico: '⚡', title: 'Вкладка: FreeLLMAPI', sub: 'бесплатные токены', run: () => setView('freellmapi') },
-    { ico: '🧠', title: 'Вкладка: LM Studio', sub: 'модели / Vulkan', run: () => setView('lm') },
+    { ico: '🧠', title: 'Вкладка: Ollama / LM Studio', sub: 'турбо GPU / модели', run: () => setView('lm') },
+    { ico: '🦙', title: 'Ollama: Турбо-оптимизация GPU + закрыть LM Studio', sub: 'Flash Attention + Q8 KV', run: () => { setView('lm'); setTimeout(() => $('#ollamaTurboBtn')?.click(), 80); } },
     { ico: '📊', title: 'Вкладка: Дашборд системы', sub: 'GPU / CPU / токены', run: () => setView('dashboard') },
     { ico: '🧩', title: 'Вкладка: Плагины', sub: 'мастерская', run: () => setView('plugins') },
     { ico: '🌐', title: 'Вкладка: Wi-Fi Кластер', sub: 'воркеры', run: () => setView('cluster') },
@@ -9848,6 +9862,251 @@ $('#cqaRunFullBtn')?.addEventListener('click', () => runClickQAAction('full'));
 $('#cqaRunClickBtn')?.addEventListener('click', () => runClickQAAction('click'));
 $('#cqaRunScanBtn')?.addEventListener('click', () => runClickQAAction('scan'));
 $('#cqaRunFixBtn')?.addEventListener('click', () => runClickQAAction('autofix'));
+
+/* ---------- Native Ollama Control Center ---------- */
+let ollamaJobTimer = null;
+
+async function refreshOllamaPanel() {
+  const chip = $('#ollamaStatusChip');
+  if (!chip) return;
+  try {
+    const st = await fetch('/api/ollama/status').then((r) => r.json());
+    if (!st.installed) {
+      chip.className = 'sec-chip warn';
+      chip.textContent = 'не установлена';
+    } else if (st.alive) {
+      chip.className = 'sec-chip ok';
+      chip.textContent = 'онлайн ' + (st.version ? 'v' + st.version : '') + (st.active_provider ? ' · активна' : '');
+    } else {
+      chip.className = 'sec-chip';
+      chip.textContent = 'сервер спит';
+    }
+
+    const sub = $('#ollamaSubText');
+    if (sub && st.tuning) {
+      sub.textContent =
+        'Flash Attention: ' + (st.tuning.flash_attention ? 'ВКЛ' : 'выкл') +
+        ' · KV-кэш: ' + (st.tuning.kv_cache_type || 'q8_0').toUpperCase() +
+        ' (−50% VRAM) · Параллельность: ' + (st.tuning.num_parallel || 1) +
+        ' · Keep-Alive: ' + (st.tuning.keep_alive || '15m');
+    }
+
+    const listEl = $('#ollamaModelsList');
+    if (listEl) {
+      listEl.innerHTML = '';
+      const models = st.models || [];
+      if (!models.length) {
+        listEl.innerHTML = '<div class="page-sub">В Ollama пока нет моделей — скачайте в 1 клик справа или импортируйте готовый .GGUF с диска без скачивания.</div>';
+      } else {
+        models.forEach((m) => {
+          const isCur = st.active_provider && st.current_model === m.name;
+          const card = document.createElement('div');
+          card.className = 'ollama-model-card' + (isCur || m.loaded ? ' active' : '');
+          const vramTag = m.loaded
+            ? ' · 🟢 В VRAM: ' + m.vram_mb + ' МБ (' + m.gpu_offload_pct + '% GPU)'
+            : '';
+          card.innerHTML =
+            '<div class="ollama-card-top">' +
+              '<span class="ollama-card-name">' + esc(m.name) + '</span>' +
+              '<span class="sec-chip ' + (m.loaded ? 'ok' : '') + '">' + (isCur ? '★ В чате' : (m.loaded ? 'В GPU' : m.size_gb + ' ГБ')) + '</span>' +
+            '</div>' +
+            '<div class="ollama-card-meta">' +
+              esc([m.parameter_size, m.quantization, m.size_gb + ' ГБ'].filter(Boolean).join(' · ')) + esc(vramTag) +
+            '</div>';
+          const btns = document.createElement('div');
+          btns.className = 'ollama-card-btns';
+
+          const useBtn = document.createElement('button');
+          useBtn.type = 'button';
+          useBtn.className = 'primary small-btn';
+          useBtn.textContent = m.loaded && isCur ? '✓ Активна в чате' : '⚡ Включить в чате';
+          useBtn.onclick = async () => {
+            useBtn.disabled = true;
+            useBtn.textContent = 'Загрузка в GPU…';
+            try {
+              const r = await api('/api/ollama/load', { model: m.name, activate: true });
+              if (r.ok) {
+                pushNotice('Модель ' + m.name + ' загружена в GPU через Ollama', 'ok');
+                await refreshState();
+                await refreshOllamaPanel();
+              } else {
+                pushNotice('Ошибка Ollama: ' + (r.error || ''), 'bad');
+              }
+            } finally {
+              useBtn.disabled = false;
+            }
+          };
+          btns.appendChild(useBtn);
+
+          if (m.loaded) {
+            const unBtn = document.createElement('button');
+            unBtn.type = 'button';
+            unBtn.className = 'ghost small-btn';
+            unBtn.textContent = 'Выгрузить';
+            unBtn.onclick = async () => {
+              await api('/api/ollama/unload', { model: m.name });
+              pushNotice('Выгружено из VRAM: ' + m.name, 'ok');
+              refreshOllamaPanel();
+              refreshState();
+            };
+            btns.appendChild(unBtn);
+          }
+
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'ghost small-btn danger-text';
+          delBtn.textContent = '🗑';
+          delBtn.title = 'Удалить модель из Ollama';
+          delBtn.onclick = async () => {
+            if (!confirm('Удалить модель ' + m.name + ' из Ollama?')) return;
+            await api('/api/ollama/delete', { model: m.name });
+            refreshOllamaPanel();
+            refreshState();
+          };
+          btns.appendChild(delBtn);
+
+          card.appendChild(btns);
+          listEl.appendChild(card);
+        });
+      }
+    }
+
+    const recEl = $('#ollamaRecList');
+    if (recEl && !recEl.childElementCount) {
+      (st.recommended || []).forEach((rec) => {
+        const c = document.createElement('div');
+        c.className = 'ollama-rec-card';
+        c.innerHTML =
+          '<div class="ollama-card-top"><span class="ollama-card-name">' + esc(rec.title) + '</span><span class="page-sub">' + esc(rec.size) + '</span></div>' +
+          '<div class="ollama-card-meta">' + esc(rec.desc) + ' (' + esc(rec.vram) + ')</div>';
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'ghost small-btn';
+        b.textContent = '⬇️ Установить ' + rec.id;
+        b.onclick = () => startOllamaPull(rec.id);
+        c.appendChild(b);
+        recEl.appendChild(c);
+      });
+    }
+
+    const ggufBox = $('#ollamaGgufBox');
+    const ggufList = $('#ollamaGgufList');
+    const ggufs = st.local_ggufs || [];
+    if (ggufBox && ggufList) {
+      ggufBox.hidden = ggufs.length === 0;
+      ggufList.innerHTML = '';
+      ggufs.forEach((g) => {
+        const row = document.createElement('div');
+        row.className = 'ollama-gguf-row';
+        row.innerHTML = '<div><div class="ollama-card-name">' + esc(g.filename) + '</div><div class="page-sub">' + esc(g.size_gb + ' ГБ · с диска') + '</div></div>';
+        const impBtn = document.createElement('button');
+        impBtn.type = 'button';
+        impBtn.className = 'ghost small-btn';
+        impBtn.textContent = '📦 Импорт в Ollama';
+        impBtn.onclick = async () => {
+          impBtn.disabled = true;
+          impBtn.textContent = 'Импорт…';
+          try {
+            const res = await api('/api/ollama/import_gguf', { path: g.path, name: g.suggested_name });
+            if (res.ok) {
+              pushNotice('GGUF импортирован в Ollama как ' + res.model, 'ok');
+              await refreshOllamaPanel();
+              await refreshState();
+            } else {
+              pushNotice('Ошибка импорта GGUF: ' + (res.error || ''), 'bad');
+            }
+          } finally {
+            impBtn.disabled = false;
+            impBtn.textContent = '📦 Импорт в Ollama';
+          }
+        };
+        row.appendChild(impBtn);
+        ggufList.appendChild(row);
+      });
+    }
+
+    renderOllamaJob(st.job);
+  } catch (_err) {
+    // ignore transient poll errors
+  }
+}
+
+function renderOllamaJob(job) {
+  const logEl = $('#ollamaJobLog');
+  if (!logEl || !job) return;
+  const hasLines = Array.isArray(job.lines) && job.lines.length > 0;
+  logEl.hidden = !job.running && !hasLines;
+  if (!logEl.hidden) {
+    logEl.textContent = '[' + (job.status || 'idle') + ']\n' + (job.lines || []).slice(-12).join('\n');
+  }
+  if (job.running && !ollamaJobTimer) {
+    ollamaJobTimer = setTimeout(async () => {
+      ollamaJobTimer = null;
+      try {
+        const jr = await fetch('/api/ollama/job').then((r) => r.json());
+        renderOllamaJob(jr.job);
+        if (!jr.job || !jr.job.running) {
+          await refreshOllamaPanel();
+          await refreshState();
+        }
+      } catch (_e) {}
+    }, 1200);
+  }
+}
+
+async function startOllamaPull(modelId) {
+  const target = (modelId || $('#ollamaPullInput')?.value || '').trim();
+  if (!target) {
+    pushNotice('Укажите имя модели Ollama (например qwen3:4b)', 'warn');
+    return;
+  }
+  const res = await api('/api/ollama/pull', { model: target });
+  if (!res.ok) {
+    pushNotice('Ollama pull: ' + (res.error || 'ошибка'), 'bad');
+    return;
+  }
+  pushNotice('Запущено скачивание модели ' + target + ' в Ollama', 'ok');
+  renderOllamaJob(res.job);
+}
+
+$('#ollamaTurboBtn')?.addEventListener('click', async () => {
+  const btn = $('#ollamaTurboBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '⚡ Оптимизация…'; }
+  try {
+    const res = await api('/api/ollama/turbo', { stop_lmstudio: true });
+    if (res.ok) {
+      const freed = (res.reclaimed_lmstudio && res.reclaimed_lmstudio.freed_ram_mb) || 0;
+      pushNotice(
+        'Турбо-режим Ollama включён (Flash Attention + Q8_0 KV)' + (freed > 0 ? ', освобождено ' + freed + ' МБ ОЗУ от LM Studio!' : '!'),
+        'ok'
+      );
+      await refreshState();
+      await refreshOllamaPanel();
+    } else {
+      pushNotice('Ollama: ' + (res.error || 'ошибка запуска'), 'bad');
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '⚡ 1 клик: Турбо Ollama + Убить LM Studio'; }
+  }
+});
+$('#ollamaStartBtn')?.addEventListener('click', async () => {
+  const res = await api('/api/ollama/start', { restart: false });
+  if (res.ok) {
+    pushNotice('Сервер Ollama запущен (v' + (res.version || '') + ')', 'ok');
+    await refreshOllamaPanel();
+    await refreshState();
+  } else {
+    pushNotice('Ollama: ' + (res.error || 'не удалось запустить'), 'bad');
+  }
+});
+$('#ollamaUnloadAllBtn')?.addEventListener('click', async () => {
+  const res = await api('/api/ollama/unload', {});
+  pushNotice('Освобождена VRAM Ollama (' + ((res.unloaded || []).length) + ' мод.)', 'ok');
+  await refreshOllamaPanel();
+  await refreshState();
+});
+$('#ollamaRefreshBtn')?.addEventListener('click', () => refreshOllamaPanel());
+$('#ollamaPullBtn')?.addEventListener('click', () => startOllamaPull());
 $('#cqaSendChatBtn')?.addEventListener('click', () => {
   if (!cqaLastBugs.length) return;
   const summary = cqaLastBugs.slice(0, 12).map((b, i) => (

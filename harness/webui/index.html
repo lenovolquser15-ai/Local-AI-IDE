@@ -131,7 +131,7 @@
       <button class="view-tab" id="tabFiles" data-view="files">📁 Файлы</button>
       <button class="view-tab" id="tabClickQA" data-view="clickqa">🖱️ Click-QA</button>
       <button class="view-tab" id="tabPlugins" data-view="plugins">Плагины</button>
-      <button class="view-tab" id="tabLM" data-view="lm">LM Studio</button>
+      <button class="view-tab" id="tabLM" data-view="lm">🦙 Ollama / LM</button>
       <button class="view-tab" id="tabFreeLLM" data-view="freellmapi">⚡ FreeLLMAPI</button>
       <button class="view-tab" id="tabDashboard" data-view="dashboard">Дашборд</button>
       <button class="view-tab" id="tabCluster" data-view="cluster">Кластер</button>
@@ -376,9 +376,48 @@
 
     <section id="viewLM" class="pageview" hidden>
       <div class="page-inner">
+        <section class="plate ollama-hero-plate" id="ollamaControlPlate">
+          <div class="plate-title-row">
+            <div>
+              <div class="plate-title">🦙 Ollama — Нативный турбо-движок (~25 МБ ОЗУ, без Electron)</div>
+              <div class="page-sub" id="ollamaSubText">Лёгкий сервер Go + GPU (Flash Attention + Q8_0 KV-кэш: −50% VRAM без потери качества) вместо тяжёлого LM Studio.</div>
+            </div>
+            <span class="grow"></span>
+            <span class="sec-chip" id="ollamaStatusChip">проверка…</span>
+            <button id="ollamaTurboBtn" class="primary small-btn" type="button" title="Включить Flash Attention + Q8_0 KV-кэш, закрыть фоновые процессы LM Studio (~660 МБ ОЗУ), перезапустить ollama serve и сделать Ollama активным движком">⚡ 1 клик: Турбо Ollama + Убить LM Studio</button>
+            <button id="ollamaStartBtn" class="ghost small-btn" type="button" title="Запустить фоновый сервер ollama serve без окна">▶️ Запустить</button>
+            <button id="ollamaUnloadAllBtn" class="ghost small-btn" type="button" title="Мгновенно выгрузить все модели Ollama из видеопамяти GPU">🧹 Очистить VRAM</button>
+            <button id="ollamaRefreshBtn" class="ghost small-btn" type="button" title="Обновить статус Ollama">↻</button>
+          </div>
+
+          <div class="ollama-grid">
+            <div class="ollama-col">
+              <div class="ollama-sec-lbl">Модели в Ollama (и в видеопамяти GPU)</div>
+              <div id="ollamaModelsList" class="cardlist">
+                <div class="page-sub">Загрузка списка моделей Ollama…</div>
+              </div>
+            </div>
+
+            <div class="ollama-col">
+              <div class="ollama-sec-lbl">Быстрая установка под 8 ГБ VRAM (RTX 5060)</div>
+              <div id="ollamaRecList" class="ollama-rec-grid"></div>
+              <div class="urlrow" style="margin-top:8px;">
+                <input type="text" id="ollamaPullInput" class="field grow" placeholder="Имя модели из библиотеки Ollama (напр. qwen3:4b или qwen2.5-coder:7b)">
+                <button id="ollamaPullBtn" class="primary small-btn" type="button">⬇️ Скачать (pull)</button>
+              </div>
+              <pre id="ollamaJobLog" class="joblog" hidden></pre>
+
+              <div id="ollamaGgufBox" class="ollama-gguf-box" hidden>
+                <div class="ollama-sec-lbl">📦 Импорт уже скачанных .GGUF с диска / из LM Studio (0 МБ трафика)</div>
+                <div id="ollamaGgufList" class="ollama-gguf-list"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <div class="page-head">
           <div>
-            <div class="page-title">LM Studio</div>
+            <div class="page-title">LM Studio (Устаревший / Резерв)</div>
             <div class="page-sub" id="lmBase">сервер: …</div>
           </div>
           <span class="grow"></span>

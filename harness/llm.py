@@ -10,11 +10,52 @@ import threading
 import time
 
 import requests
+from requests.adapters import HTTPAdapter
 
-from .config import DATA_DIR
+from .config import DATA_DIR, normalize_context
 
 PROTOCOL_CACHE = os.path.join(DATA_DIR, "protocol_cache.json")
 CHARS_PER_TOKEN = 3.6
+
+_ORIG_REQ_GET = requests.get
+_ORIG_REQ_POST = requests.post
+_HTTP_SESSION = requests.Session()
+_HTTP_ADAPTER = HTTPAdapter(pool_connections=12, pool_maxsize=24, max_retries=0)
+_HTTP_SESSION.mount("http://", _HTTP_ADAPTER)
+_HTTP_SESSION.mount("https://", _HTTP_ADAPTER)
+_PROTO_MEM_CACHE = {"mtime_ns": -1, "data": {}, "lock": threading.Lock()}
+
+
+def _is_loopback(url):
+    low = str(url or "").lower()
+    return "://127.0.0.1" in low or "://localhost" in low or "://[::1]" in low
+
+
+def _http_get(url, **kwargs):
+    fn = _HTTP_SESSION.get if requests.get is _ORIG_REQ_GET else requests.get
+    return fn(url, **kwargs)
+
+
+def _http_post(url, **kwargs):
+    fn = _HTTP_SESSION.post if requests.post is _ORIG_REQ_POST else requests.post
+    return fn(url, **kwargs)
+
+
+def _read_protocol_cache():
+    with _PROTO_MEM_CACHE["lock"]:
+        try:
+            st = os.stat(PROTOCOL_CACHE)
+            if st.st_mtime_ns == _PROTO_MEM_CACHE["mtime_ns"]:
+                return dict(_PROTO_MEM_CACHE["data"])
+            with open(PROTOCOL_CACHE, "r", encoding="utf-8") as fh:
+                parsed = json.load(fh)
+            if isinstance(parsed, dict):
+                _PROTO_MEM_CACHE["mtime_ns"] = st.st_mtime_ns
+                _PROTO_MEM_CACHE["data"] = parsed
+                return dict(parsed)
+        except Exception:
+            pass
+    return {}
 
 
 class SpeedMeter:
@@ -248,7 +289,8 @@ class LLM:
         if mod is not None:
             return [m.get("id") for m in mod._available_proxy_models(self.cfg, include_live=True) if m.get("id")]
         try:
-            resp = requests.get(self.base + "/models", headers=self.headers(), timeout=15)
+            t_out = (0.55, 6.0) if _is_loopback(self.base) else (4.0, 15.0)
+            resp = _http_get(self.base + "/models", headers=self.headers(), timeout=t_out)
             resp.raise_for_status()
             items = resp.json().get("data", [])
             return [m.get("id") for m in items if m.get("id")]
@@ -263,16 +305,27 @@ class LLM:
             except Exception:
                 return False
         try:
-            requests.get(self.base + "/models", timeout=4)
+            t_out = (0.45, 2.0) if _is_loopback(self.base) else 4
+            _http_get(self.base + "/models", timeout=t_out)
             return True
         except Exception:
             return False
 
     def detect_context_length(self, model=None):
-        """Автоопределение размера контекста из LM Studio (GET /v1/models или CLI)."""
+        """Автоопределение размера контекста из Ollama / LM Studio (GET /v1/models или CLI)."""
         target = model or self.model
+        if (self.cfg or {}).get("provider") == "ollama":
+            try:
+                from . import ollama_mgr
+                _mods, running = ollama_mgr.list_models_and_ps(self.cfg)
+                for r in running:
+                    if (not target or r.get("name") == target) and int(r.get("context_length") or 0) > 512:
+                        return int(r["context_length"])
+            except Exception:
+                pass
         try:
-            resp = requests.get(self.base + "/models", headers=self.headers(), timeout=4)
+            t_out = (0.5, 3.0) if _is_loopback(self.base) else 4
+            resp = _http_get(self.base + "/models", headers=self.headers(), timeout=t_out)
             if resp.ok:
                 items = resp.json().get("data", [])
                 for m in items:
@@ -284,13 +337,14 @@ class LLM:
                         return ctx
         except Exception:
             pass
-        try:
-            from . import lms
-            readiness = lms.readiness(self.cfg)
-            if readiness.get("context_length"):
-                return readiness["context_length"]
-        except Exception:
-            pass
+        if (self.cfg or {}).get("provider") == "lmstudio":
+            try:
+                from . import lms
+                readiness = lms.readiness(self.cfg)
+                if readiness.get("context_length"):
+                    return readiness["context_length"]
+            except Exception:
+                pass
         return None
 
     def _ensure_model(self):
@@ -300,7 +354,7 @@ class LLM:
                 return self.model
             available = [m for m in self.models() if "embedding" not in m.lower()]
             if not available:
-                raise LLMError("на %s нет ни одной модели — скачай что-нибудь в LM Studio" % self.base)
+                raise LLMError("на %s нет ни одной модели — скачай модель в %s" % (self.base, self.label))
             self.model = available[0]
         return self.model
 
@@ -312,6 +366,11 @@ class LLM:
             "temperature": self.cfg.get("temperature", 0.4),
             "max_tokens": self.cfg.get("max_tokens", 1500),
         }
+        if (self.cfg or {}).get("provider") == "ollama":
+            ctx_len = normalize_context(self.cfg.get("context_tokens"), 16384)
+            eval_batch = max(64, min(int(self.cfg.get("lms_eval_batch") or 512), 2048))
+            body["keep_alive"] = str(self.cfg.get("ollama_keep_alive") or "15m")
+            body["options"] = {"num_ctx": ctx_len, "num_batch": eval_batch}
         if stream:
             body["stream_options"] = {"include_usage": True}
         if protocol == "native" and tools:
@@ -443,8 +502,9 @@ class LLM:
         except Exception:
             pass
         meter = self.meter
+        conn_t = 1.5 if _is_loopback(url) else 15
         if not stream:
-            resp = requests.post(url, headers=self.headers(), json=body, timeout=(15, 900))
+            resp = _http_post(url, headers=self.headers(), json=body, timeout=(conn_t, 900))
             if resp.status_code >= 400:
                 raise LLMError("HTTP %s: %s%s" % (resp.status_code, resp.text[:600], self._model_hint(resp.text)))
             resp.encoding = "utf-8"
@@ -452,7 +512,7 @@ class LLM:
             return self._finish_json_payload(resp.json(), emit_stream=False)
         result = {"role": "assistant", "content": "", "tool_calls": [], "reasoning": "", "finish_reason": ""}
         buffers = {}
-        resp = requests.post(url, headers=self.headers(), json=body, stream=True, timeout=(15, 900))
+        resp = _http_post(url, headers=self.headers(), json=body, stream=True, timeout=(conn_t, 900))
         with self._active_lock:
             self._active_response = resp
         if resp.status_code >= 400:
@@ -465,12 +525,19 @@ class LLM:
         self._capture_route_header(resp)
         ctype = (resp.headers.get("content-type") or "").lower()
         if "event-stream" not in ctype:
-            return self._finish_json_payload(resp.json(), emit_stream=True)
+            try:
+                return self._finish_json_payload(resp.json(), emit_stream=True)
+            finally:
+                resp.close()
+                with self._active_lock:
+                    self._active_response = None
         splitter = ThinkSplitter(self.reason_cb)
         try:
             from . import thermal as thermal_mod
         except Exception:
             thermal_mod = None
+        thermal_check_at = 0.0
+        t_delay = 0.0
         try:
             for raw in resp.iter_lines(decode_unicode=True):
                 if not raw or not raw.startswith("data:"):
@@ -483,7 +550,12 @@ class LLM:
                 except ValueError:
                     continue
                 if thermal_mod:
-                    t_delay = thermal_mod.get_stream_delay(self.cfg)
+                    now = time.monotonic()
+                    if now >= thermal_check_at:
+                        # Recheck pacing every 250 ms, without reading config.json
+                        # and rebuilding thermal status for every token.
+                        t_delay = thermal_mod.get_stream_delay(self.cfg)
+                        thermal_check_at = now + 0.25
                     if t_delay > 0:
                         time.sleep(t_delay)
                 meter.usage(chunk.get("usage") or {})
@@ -517,12 +589,13 @@ class LLM:
                         slot["arguments"] += fn["arguments"]
                         meter.piece(fn["arguments"])
         except Exception as exc:
+            raise LLMError("%s оборвал поток на середине (%s). Обычно это переполнение контекста "
+                            "модели или её выгрузка — перезагрузи модель и повтори."
+                            % (self.label, exc.__class__.__name__ if not str(exc) else str(exc)[:200]))
+        finally:
             resp.close()
             with self._active_lock:
                 self._active_response = None
-            raise LLMError("LM Studio оборвал поток на середине (%s). Обычно это переполнение контекста "
-                           "модели или её выгрузка — перезагрузи модель с большим контекстом и повтори."
-                           % (exc.__class__.__name__ if not str(exc) else str(exc)[:200]))
         tail = splitter.flush()
         if tail:
             result["content"] += tail
@@ -589,6 +662,18 @@ class LLM:
                 except requests.RequestException as exc:
                     if stop is not None and stop.is_set():
                         raise LLMError("остановлено пользователем") from exc
+                    if (
+                        attempt == 0
+                        and self.meter.chars == 0
+                        and (self.cfg or {}).get("provider") == "ollama"
+                        and (((self.cfg or {}).get("providers") or {}).get("ollama") or {}).get("autostart", True)
+                    ):
+                        try:
+                            from . import ollama_mgr
+                            ollama_mgr.start_server(self.cfg, wait=10.0)
+                            continue
+                        except Exception:
+                            pass
                     if attempt < len(backoffs) and self.meter.chars == 0 and self._is_transient_llm_error(exc):
                         wait_s = backoffs[attempt]
                         if stop is not None and stop.wait(wait_s):
@@ -636,14 +721,10 @@ class LLM:
                 return "json"
             if low.startswith("auto"):
                 return "native"
-            try:
-                with open(PROTOCOL_CACHE, "r", encoding="utf-8") as fh:
-                    cache = json.load(fh)
-                known = cache.get("%s|%s" % (self.base, self.model or "auto"))
-                if known:
-                    return known
-            except Exception:
-                pass
+            cache_f = _read_protocol_cache()
+            known = cache_f.get("%s|%s" % (self.base, self.model or "auto"))
+            if known:
+                return known
             return "native"
         # Fast-path: if LM Studio metadata explicitly marks model as NOT trained for tool use,
         # skip the slow network probe and use our universal text/JSON protocol immediately.
@@ -661,15 +742,11 @@ class LLM:
                         break
             except Exception:
                 pass
-        try:
-            with open(PROTOCOL_CACHE, "r", encoding="utf-8") as fh:
-                cache = json.load(fh)
-            key = "%s|%s" % (self.base, self.model or "auto")
-            known = cache.get(key)
-            if known:
-                return known
-        except Exception:
-            cache = {}
+        cache = _read_protocol_cache()
+        key = "%s|%s" % (self.base, self.model or "auto")
+        known = cache.get(key)
+        if known:
+            return known
         probe = [{"role": "user", "content": "Call the tool ping once. Do not answer in prose."}]
         protocol = "json"
         try:

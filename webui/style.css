@@ -4934,3 +4934,89 @@ html[data-theme="light"] .cbench-cnt {
   }
 }
 
+/* ---------- Ollama Turbo Control Plate ---------- */
+.ollama-hero-plate {
+  border-color: rgba(34, 197, 94, 0.32);
+  background: linear-gradient(180deg, rgba(34, 197, 94, 0.06) 0%, var(--layer-1) 100%);
+  margin-bottom: 18px;
+}
+.ollama-grid {
+  display: grid;
+  grid-template-columns: 1.05fr 1fr;
+  gap: 14px;
+  margin-top: 12px;
+}
+.ollama-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ollama-sec-lbl {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.ollama-rec-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.ollama-rec-card,
+.ollama-model-card,
+.ollama-gguf-row {
+  background: var(--layer-2);
+  border: 1px solid var(--l1);
+  border-radius: var(--r-sm);
+  padding: 10px 12px;
+}
+.ollama-model-card.active {
+  border-color: rgba(34, 197, 94, 0.48);
+}
+.ollama-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ollama-card-name {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-1);
+}
+.ollama-card-meta {
+  font-size: 11.5px;
+  color: var(--text-3);
+  margin: 4px 0 8px;
+  line-height: 1.4;
+}
+.ollama-card-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ollama-gguf-box {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--l1);
+}
+.ollama-gguf-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+.ollama-gguf-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+@media (max-width: 960px) {
+  .ollama-grid,
+  .ollama-rec-grid {
+    grid-template-columns: 1fr;
+  }
+}
+

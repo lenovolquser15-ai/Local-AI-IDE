@@ -1,4 +1,5 @@
 """Local HTTP server: SSE event stream for the web UI, plus provider autostart."""
+import gzip
 import json
 import os
 import subprocess
@@ -12,6 +13,7 @@ from . import dnsfix
 from . import LOCALHARNESS
 from . import llm as llm_mod
 from . import lms as lms_mod
+from . import ollama_mgr
 from . import memory as mem_mod
 from . import plugins
 from . import remote
@@ -68,8 +70,28 @@ _RESTARTER_LOCK = threading.Lock()
 TRANSIENT = {"delta", "reason", "speed", "tool_start"}
 
 # provider probe cache: /api/state is polled, and a cold /models with 15s timeout hurts the UI
-_PROBE = {"at": 0.0, "value": None, "lock": threading.Lock()}
-_PROBE_TTL = 3.0
+_PROBE = {"at": 0.0, "key": None, "value": None, "busy": False, "lock": threading.Lock()}
+_PROBE_TTL = 4.0
+_STATIC_CACHE = {}
+_STATIC_LOCK = threading.Lock()
+_MICRO_CACHE = {"lock": threading.Lock(), "slots": {}}
+
+
+def _invalidate_probe(*_args):
+    with _PROBE["lock"]:
+        _PROBE["at"] = 0.0
+
+
+def _micro_cached(slot_name, ttl, builder):
+    now = time.monotonic()
+    with _MICRO_CACHE["lock"]:
+        hit = _MICRO_CACHE["slots"].get(slot_name)
+        if hit is not None and (now - hit[0]) < ttl:
+            return hit[1]
+    val = builder()
+    with _MICRO_CACHE["lock"]:
+        _MICRO_CACHE["slots"][slot_name] = (time.monotonic(), val)
+    return val
 
 # LM Studio long jobs (download / load / import): one at a time, log tail for the UI
 LMS_JOB = {"id": None, "kind": "", "status": "idle", "lines": [], "started": 0.0, "ended": None,
@@ -147,15 +169,42 @@ def cached_dns_probe():
     return _DNS_PROBE["value"] or {"ok": True, "ip": "cached"}
 
 
-def cached_provider_status(cfg):
+def cached_provider_status(cfg, force=False):
     now = time.time()
-    if _PROBE["value"] is not None and now - _PROBE["at"] < _PROBE_TTL:
+    prov_name = cfg.get("provider")
+    base_url = ((cfg.get("providers") or {}).get(prov_name) or {}).get("base_url")
+    pkey = (prov_name, base_url, cfg.get("model"))
+    if not force and _PROBE["value"] is not None and _PROBE.get("key") == pkey and now - _PROBE["at"] < _PROBE_TTL:
         return _PROBE["value"]
+
+    # Stale-while-revalidate when same provider/base_url already has a cached value:
+    # refresh in background so /api/state never stalls on subprocess or TCP timeouts!
+    if not force and _PROBE["value"] is not None and _PROBE.get("key") and _PROBE["key"][:2] == pkey[:2]:
+        with _PROBE["lock"]:
+            if not _PROBE.get("busy"):
+                _PROBE["busy"] = True
+                cfg_snap = dict(cfg)
+
+                def _bg_probe():
+                    try:
+                        val = provider_status(cfg_snap)
+                        with _PROBE["lock"]:
+                            _PROBE["value"] = val
+                            _PROBE["key"] = pkey
+                            _PROBE["at"] = time.time()
+                    finally:
+                        with _PROBE["lock"]:
+                            _PROBE["busy"] = False
+
+                threading.Thread(target=_bg_probe, daemon=True, name="lh-probe-bg").start()
+            return _PROBE["value"]
+
     with _PROBE["lock"]:
-        if _PROBE["value"] is not None and time.time() - _PROBE["at"] < _PROBE_TTL:
+        if not force and _PROBE["value"] is not None and _PROBE.get("key") == pkey and time.time() - _PROBE["at"] < _PROBE_TTL:
             return _PROBE["value"]
         value = provider_status(cfg)
         _PROBE["value"] = value
+        _PROBE["key"] = pkey
         _PROBE["at"] = time.time()
         return value
 
@@ -425,6 +474,8 @@ def provider_status(cfg):
     chat = [m for m in api_models if m and "embedding" not in m.lower()]
     disk = []
     loaded_list = []
+    ollama_models = []
+    ollama_running = []
     if cfg.get("provider") == "lmstudio":
         try:
             disk, _disk_err = lms_mod.disk_models(cfg, timeout=8)
@@ -434,7 +485,36 @@ def provider_status(cfg):
             loaded_list, _ps_err = lms_mod.loaded_models(cfg, timeout=6)
         except Exception:
             loaded_list = []
+    elif cfg.get("provider") == "ollama" and alive:
+        try:
+            ollama_models, ollama_running = ollama_mgr.list_models_and_ps(cfg)
+        except Exception:
+            ollama_models, ollama_running = [], []
     model_meta = {}
+    if ollama_models:
+        run_by_name = {r["name"]: r for r in ollama_running}
+        for om in ollama_models:
+            key = om["name"]
+            if "embed" in key.lower():
+                continue
+            if key not in chat:
+                chat.append(key)
+            r_hit = run_by_name.get(key)
+            model_meta[key] = {
+                "modelKey": key,
+                "path": key,
+                "displayName": key,
+                "maxContextLength": (r_hit.get("context_length") if r_hit else 0) or 32768,
+                "sizeBytes": om.get("size_bytes") or 0,
+                "paramsString": om.get("parameter_size") or "",
+                "quantization": om.get("quantization") or "",
+                "vision": any(h in key.lower() for h in vision_mod.VISION_HINTS),
+                "trainedForToolUse": True,
+                "loaded": bool(r_hit),
+                "loadedContextLength": r_hit.get("context_length") if r_hit else None,
+                "vramMb": r_hit.get("vram_mb") if r_hit else 0.0,
+                "gpuOffloadPct": r_hit.get("gpu_offload_pct") if r_hit else 0,
+            }
     for item in disk:
         key = lms_mod.model_key(item)
         if not key or item.get("type") == "embedding" or "embedding" in key.lower():
@@ -508,11 +588,15 @@ def provider_status(cfg):
 
 
 def ensure_provider(cfg, wait=45.0):
-    """Разбудить провайдера: GUI через explorer (иначе процесс умирает без рабочего стола),
-    затем при необходимости lms server start."""
+    """Разбудить провайдера: для Ollama — быстрый headless `ollama serve` (~25 МБ ОЗУ),
+    для LM Studio — GUI через explorer + lms server start."""
     status = provider_status(cfg)
     if status["alive"]:
         return status
+    if cfg.get("provider") == "ollama":
+        ollama_mgr.start_server(cfg, wait=min(float(wait or 15.0), 18.0))
+        _invalidate_probe()
+        return provider_status(cfg)
     prov = cfg["providers"][cfg["provider"]]
     if not prov.get("autostart"):
         return status
@@ -621,6 +705,13 @@ _MAX_POST_BYTES = 50 * 1024 * 1024
 
 def _json_response(handler, data, status=200, headers=None):
     raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    extra_hdrs = dict(headers or {})
+    if len(raw) >= 1024 and "gzip" in (handler.headers.get("Accept-Encoding") or "").lower():
+        gz = gzip.compress(raw, compresslevel=4)
+        if len(gz) < len(raw):
+            raw = gz
+            extra_hdrs["Content-Encoding"] = "gzip"
+            extra_hdrs["Vary"] = "Accept-Encoding"
     try:
         handler.send_response(status)
         handler.send_header("Content-Type", "application/json; charset=utf-8")
@@ -628,7 +719,7 @@ def _json_response(handler, data, status=200, headers=None):
         handler.send_header("Cache-Control", "no-store")
         handler.send_header("X-Content-Type-Options", "nosniff")
         handler.send_header("Referrer-Policy", "no-referrer")
-        for hk, hv in (headers or {}).items():
+        for hk, hv in extra_hdrs.items():
             handler.send_header(hk, str(hv))
         handler.end_headers()
         handler.wfile.write(raw)
@@ -687,41 +778,48 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/state":
             cfg = load()
-            ps = cached_provider_status(cfg)
+            force_probe = query.get("refresh", ["0"])[0] in ("1", "true", "yes")
+            ps = cached_provider_status(cfg, force=force_probe)
             dns_probe = cached_dns_probe()
             pl = plugins.status()
             tools_list = [spec["name"] for spec in schemas.entries(cfg.get("tool_profile", "core"), cfg)]
-            loaded_items, _ = lms_mod.loaded_models(cfg) if cfg.get("provider") == "lmstudio" else ([], "")
-            lms_loaded = [lms_mod.model_key(m) for m in (loaded_items or []) if lms_mod.model_key(m)]
+            meta_map = (ps.get("model_meta") or {}) if isinstance(ps, dict) else {}
+            lms_loaded = [k for k, m in meta_map.items() if isinstance(m, dict) and m.get("loaded")]
             lan_ip = get_lan_ip()
             port = int(cfg.get("port", 7788))
             sess_rows = session_mod.list_sessions()
             fmod = _freellmapi_module()
             freellm_summary = None
             if fmod is not None:
-                try:
-                    fl_models = [m.get("id") for m in fmod._available_proxy_models(cfg, include_live=False) if m.get("id")]
-                    fl_pool = fmod._load_pool()
-                    fl_entries = fmod._collect_entries(cfg)
-                    fl_usage = fl_pool.get("usage") or {}
-                    fl_tov = (
-                        (ps.get("freellmapi") or {}).get("token_overview")
-                        if isinstance(ps, dict) and isinstance(ps.get("freellmapi"), dict)
-                        else None
-                    ) or fmod._compute_token_overview(cfg, gw_info={"alive": False}, entries=fl_entries, usage_obj=fl_usage)
-                    freellm_summary = {
-                        "enabled": True,
-                        "keys_count": len(fl_entries),
-                        "models": fl_models,
-                        "selected_model": (cfg.get("model") if cfg.get("provider") == "freellmapi" else (cfg.get("provider_models") or {}).get("freellmapi")) or "auto",
-                        "last_route": fmod.get_last_route(),
-                        "usage": fl_usage,
-                        "usage_by_model": fmod._usage_by_model_rows(fl_usage),
-                        "token_overview": fl_tov,
-                        "local_key_sync": (not tunneled and self.client_address[0] in ("127.0.0.1", "::1") and local_sync_mod.is_enabled(cfg)),
-                    }
-                except Exception:
-                    freellm_summary = None
+                def _build_fl_summary():
+                    try:
+                        fl_models = [m.get("id") for m in fmod._available_proxy_models(cfg, include_live=False) if m.get("id")]
+                        fl_pool = fmod._load_pool()
+                        fl_entries = fmod._collect_entries(cfg)
+                        fl_usage = fl_pool.get("usage") or {}
+                        fl_tov = (
+                            (ps.get("freellmapi") or {}).get("token_overview")
+                            if isinstance(ps, dict) and isinstance(ps.get("freellmapi"), dict)
+                            else None
+                        ) or fmod._compute_token_overview(cfg, gw_info={"alive": False}, entries=fl_entries, usage_obj=fl_usage)
+                        return {
+                            "enabled": True,
+                            "keys_count": len(fl_entries),
+                            "models": fl_models,
+                            "selected_model": (cfg.get("model") if cfg.get("provider") == "freellmapi" else (cfg.get("provider_models") or {}).get("freellmapi")) or "auto",
+                            "last_route": fmod.get_last_route(),
+                            "usage": fl_usage,
+                            "usage_by_model": fmod._usage_by_model_rows(fl_usage),
+                            "token_overview": fl_tov,
+                            "local_key_sync": (not tunneled and self.client_address[0] in ("127.0.0.1", "::1") and local_sync_mod.is_enabled(cfg)),
+                        }
+                    except Exception:
+                        return None
+                freellm_summary = _micro_cached("freellm_summary", 1.5, _build_fl_summary)
+            mem_count = _micro_cached("mem_count", 2.0, lambda: len(mem_mod.list_facts()))
+            rag_st = _micro_cached("rag_status", 2.0, rag_mod.status)
+            edge_avail = _micro_cached("edge_tts", 30.0, voice_mod.edge_tts_available)
+            lms_rt = _micro_cached("lms_runtimes", 10.0, lambda: lms_mod.list_runtimes(cfg)) if cfg.get("provider") == "lmstudio" else None
             _json_response(self, {
                 "version": LOCALHARNESS,
                 "uptime": int(time.time() - STARTED),
@@ -746,7 +844,7 @@ class Handler(BaseHTTPRequestHandler):
                 "lms_kv_quant": cfg.get("lms_kv_quant", "f16"),
                 "lms_eval_batch": cfg.get("lms_eval_batch", 512),
                 "lms_ttl": cfg.get("lms_ttl"),
-                "lms_runtimes": lms_mod.list_runtimes(cfg) if cfg.get("provider") == "lmstudio" else None,
+                "lms_runtimes": lms_rt,
                 "workspace": _active_workspace(cfg),
                 "workspace_enabled": bool(cfg.get("workspace_enabled", False)),
                 "workspaces": _collect_workspaces(cfg, sess_rows),
@@ -758,7 +856,7 @@ class Handler(BaseHTTPRequestHandler):
                 "obscura_cdp": cfg.get("obscura_cdp", "http://127.0.0.1:9223"),
                 "obscura_status": _obscura_status_safe(cfg),
                 "memory_enabled": cfg.get("memory_enabled", False),
-                "memory_facts_count": len(mem_mod.list_facts()),
+                "memory_facts_count": mem_count,
                 "image_gen_enabled": cfg.get("image_gen_enabled", False),
                 "comfyui_url": cfg.get("comfyui_url", "http://127.0.0.1:8188"),
                 "lan_access": cfg.get("lan_access", False),
@@ -778,12 +876,12 @@ class Handler(BaseHTTPRequestHandler):
                 "persona": cfg.get("persona", "default"),
                 "personas": schemas.PERSONAS,
                 "toast_notifications": cfg.get("toast_notifications", True),
-                "rag": rag_mod.status(),
+                "rag": rag_st,
                 "mcp_servers": mcp_mod.list_servers(cfg).get("servers", []),
                 "voice": {
                     "engine": cfg.get("voice_engine", "auto"),
                     "xtts_url": cfg.get("voice_xtts_url", "http://127.0.0.1:8020"),
-                    "edge_available": voice_mod.edge_tts_available(),
+                    "edge_available": edge_avail,
                     "voice_preset": cfg.get("voice_preset", "ru_female_warm"),
                     "voice_language": cfg.get("voice_language", "ru"),
                     "voice_speed": cfg.get("voice_speed", 1.0),
@@ -1127,6 +1225,14 @@ class Handler(BaseHTTPRequestHandler):
                 "items": items,
                 "last_route": mod.get_last_route(),
             })
+            return
+
+        if path == "/api/ollama/status":
+            _json_response(self, ollama_mgr.status(load()))
+            return
+
+        if path == "/api/ollama/job":
+            _json_response(self, {"ok": True, "job": ollama_mgr.job_snapshot()})
             return
 
         if path == "/api/click_qa/status":
@@ -1609,6 +1715,53 @@ class Handler(BaseHTTPRequestHandler):
                 "error": added.get("error"),
             }, 200 if added.get("ok") else 400)
             return
+        if path == "/api/ollama/turbo":
+            res = ollama_mgr.apply_turbo_optimization(load(), stop_lmstudio=bool(body.get("stop_lmstudio", True)))
+            _invalidate_probe()
+            _json_response(self, res, 200 if res.get("ok") else 400)
+            return
+        if path == "/api/ollama/start":
+            res = ollama_mgr.start_server(load(), wait=float(body.get("wait") or 12.0), restart=bool(body.get("restart", False)))
+            _invalidate_probe()
+            _json_response(self, res, 200 if res.get("ok") else 400)
+            return
+        if path == "/api/ollama/pull":
+            res = ollama_mgr.pull_model_async(body.get("model"), load(), on_done=_invalidate_probe)
+            _json_response(self, res, 200 if res.get("ok") else 400)
+            return
+        if path == "/api/ollama/load":
+            cfg = load()
+            mname = str(body.get("model") or "").strip()
+            res = ollama_mgr.load_model(mname, cfg)
+            if res.get("ok") and body.get("activate", True) and mname:
+                cfg["provider"] = "ollama"
+                cfg["model"] = mname
+                cfg.setdefault("provider_models", {})["ollama"] = mname
+                save(cfg)
+            _invalidate_probe()
+            _json_response(self, res, 200 if res.get("ok") else 400)
+            return
+        if path == "/api/ollama/unload":
+            res = ollama_mgr.unload_model(body.get("model", ""), load())
+            _invalidate_probe()
+            _json_response(self, res, 200 if res.get("ok") else 400)
+            return
+        if path == "/api/ollama/delete":
+            res = ollama_mgr.delete_model(body.get("model", ""), load())
+            _invalidate_probe()
+            _json_response(self, res, 200 if res.get("ok") else 400)
+            return
+        if path == "/api/ollama/import_gguf":
+            cfg = load()
+            res = ollama_mgr.import_gguf_sync(body.get("path"), body.get("name", ""), cfg)
+            if res.get("ok") and res.get("model"):
+                cfg["provider"] = "ollama"
+                cfg["model"] = res["model"]
+                cfg.setdefault("provider_models", {})["ollama"] = res["model"]
+                save(cfg)
+            _invalidate_probe()
+            _json_response(self, res, 200 if res.get("ok") else 400)
+            return
         if path == "/api/click_qa/run":
             mod = _click_qa_module()
             if not mod:
@@ -1657,12 +1810,43 @@ class Handler(BaseHTTPRequestHandler):
         for base in bases:
             path = os.path.join(base, name)
             if os.path.isfile(path):
-                self.send_response(200)
-                self.send_header("Content-Type", content_type + "; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                with open(path, "rb") as fh:
-                    self.wfile.write(fh.read())
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                cache_key = path
+                with _STATIC_LOCK:
+                    entry = _STATIC_CACHE.get(cache_key)
+                    if not entry or entry[0] != st.st_mtime_ns or entry[1] != st.st_size:
+                        with open(path, "rb") as fh:
+                            raw_bytes = fh.read()
+                        etag = 'W/"%x-%x"' % (st.st_mtime_ns, st.st_size)
+                        gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) >= 512 else raw_bytes
+                        entry = (st.st_mtime_ns, st.st_size, etag, raw_bytes, gz_bytes)
+                        _STATIC_CACHE[cache_key] = entry
+                _mt, _sz, etag, raw_bytes, gz_bytes = entry
+                inm = (self.headers.get("If-None-Match") or "").strip()
+                if inm and etag in inm:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    return
+                use_gz = len(gz_bytes) < len(raw_bytes) and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+                payload = gz_bytes if use_gz else raw_bytes
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", content_type + "; charset=utf-8")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("ETag", etag)
+                    if use_gz:
+                        self.send_header("Content-Encoding", "gzip")
+                        self.send_header("Vary", "Accept-Encoding")
+                    self.end_headers()
+                    self.wfile.write(payload)
+                except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+                    pass
                 return
         self.send_response(404)
         self.end_headers()
@@ -3191,6 +3375,11 @@ def serve(cfg):
                         args=(current,),
                         daemon=True,
                     ).start()
+            except Exception:
+                pass
+            try:
+                if current.get("provider") == "ollama" and ((current.get("providers") or {}).get("ollama") or {}).get("autostart", True):
+                    threading.Thread(target=ollama_mgr.start_server, args=(current, 12.0), daemon=True).start()
             except Exception:
                 pass
             try:
