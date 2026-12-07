@@ -84,13 +84,14 @@ def _invalidate_probe(*_args):
 
 def _micro_cached(slot_name, ttl, builder):
     now = time.monotonic()
+    full_key = (slot_name, config_path(), data_dir())
     with _MICRO_CACHE["lock"]:
-        hit = _MICRO_CACHE["slots"].get(slot_name)
+        hit = _MICRO_CACHE["slots"].get(full_key)
         if hit is not None and (now - hit[0]) < ttl:
             return hit[1]
     val = builder()
     with _MICRO_CACHE["lock"]:
-        _MICRO_CACHE["slots"][slot_name] = (time.monotonic(), val)
+        _MICRO_CACHE["slots"][full_key] = (time.monotonic(), val)
     return val
 
 # LM Studio long jobs (download / load / import): one at a time, log tail for the UI
@@ -815,16 +816,31 @@ class Handler(BaseHTTPRequestHandler):
                         }
                     except Exception:
                         return None
-                freellm_summary = _micro_cached("freellm_summary", 1.5, _build_fl_summary)
+                fl_key = ("freellm_summary", cfg.get("provider"), cfg.get("model"), bool((cfg.get("local_key_sync") or {}).get("enabled")), bool(tunneled))
+                freellm_summary = _micro_cached(fl_key, 1.5, _build_fl_summary)
             mem_count = _micro_cached("mem_count", 2.0, lambda: len(mem_mod.list_facts()))
             rag_st = _micro_cached("rag_status", 2.0, rag_mod.status)
             edge_avail = _micro_cached("edge_tts", 30.0, voice_mod.edge_tts_available)
             lms_rt = _micro_cached("lms_runtimes", 10.0, lambda: lms_mod.list_runtimes(cfg)) if cfg.get("provider") == "lmstudio" else None
+            lms_installed = _micro_cached(
+                "lms_installed",
+                30.0,
+                lambda: bool(
+                    os.path.isfile(str(((cfg.get("providers") or {}).get("lmstudio") or {}).get("exe") or ""))
+                    or lms_mod.cli_path(cfg)
+                ),
+            )
+            visible_providers = {
+                k: v["label"]
+                for k, v in cfg["providers"].items()
+                if k != "lmstudio" or lms_installed or cfg.get("provider") == "lmstudio"
+            }
             _json_response(self, {
                 "version": LOCALHARNESS,
                 "uptime": int(time.time() - STARTED),
                 "provider": cfg["provider"],
-                "providers": {k: v["label"] for k, v in cfg["providers"].items()},
+                "providers": visible_providers,
+                "lms_installed": lms_installed,
                 "provider_models": cfg.get("provider_models") or {},
                 "model": cfg.get("model"),
                 "freellmapi": freellm_summary,

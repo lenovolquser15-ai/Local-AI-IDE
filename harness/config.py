@@ -7,18 +7,10 @@ import threading
 DEFAULTS = {
     "port": 7788,
     "host": "127.0.0.1",
-    "provider": "lmstudio",
+    "provider": "ollama",
     "model": None,
     "tool_protocol": "auto",
     "providers": {
-        "lmstudio": {
-            "label": "LM Studio",
-            "base_url": "http://127.0.0.1:1234/v1",
-            "api_key": "lm-studio",
-            "autostart": True,
-            "exe": os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "LM Studio", "LM Studio.exe"),
-            "lms_cli": os.path.join(os.path.expanduser("~"), ".lmstudio", "bin", "lms.exe"),
-        },
         "ollama": {
             "label": "Ollama",
             "base_url": "http://127.0.0.1:11434/v1",
@@ -26,16 +18,24 @@ DEFAULTS = {
             "autostart": True,
             "exe": os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Ollama", "ollama.exe"),
         },
-        "strata": {
-            "label": "Strata (MoE Engine)",
-            "base_url": "http://127.0.0.1:8080/v1",
-            "api_key": "strata",
-            "autostart": False,
-        },
         "freellmapi": {
             "label": "FreeLLMAPI (Бесплатно)",
             "base_url": "http://127.0.0.1:7788/api/freellmapi/v1",
             "api_key": "freellmapi-local",
+            "autostart": False,
+        },
+        "lmstudio": {
+            "label": "LM Studio",
+            "base_url": "http://127.0.0.1:1234/v1",
+            "api_key": "lm-studio",
+            "autostart": False,
+            "exe": os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "LM Studio", "LM Studio.exe"),
+            "lms_cli": os.path.join(os.path.expanduser("~"), ".lmstudio", "bin", "lms.exe"),
+        },
+        "strata": {
+            "label": "Strata (MoE Engine)",
+            "base_url": "http://127.0.0.1:8080/v1",
+            "api_key": "strata",
             "autostart": False,
         },
     },

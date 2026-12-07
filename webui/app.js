@@ -1427,21 +1427,25 @@ function renderModelMenu(st) {
   const lmsBar = $('#mmLmsBar');
   if (lmsBar) {
     const isLms = st.provider === 'lmstudio';
-    lmsBar.hidden = !isLms;
-    if (isLms) {
+    const isOllama = st.provider === 'ollama';
+    lmsBar.hidden = !(isLms || isOllama);
+    if (isLms || isOllama) {
       const rtInfo = st.lms_runtimes || {};
       const engChip = $('#mmLmsEngineChip');
       if (engChip) {
-        if (rtInfo.vulkan_active) {
+        if (isOllama) {
+          engChip.textContent = '🦙 Ollama GPU';
+          engChip.title = 'Нативный сервер Ollama (нажми для управления моделями и VRAM)';
+        } else if (rtInfo.vulkan_active) {
           engChip.textContent = '🌋 Vulkan' + (rtInfo.active_version ? ' v' + rtInfo.active_version : '');
-          engChip.title = 'Активен движок Vulkan llama.cpp (нажми для настроек LM Studio)';
+          engChip.title = 'Активен движок Vulkan llama.cpp (нажми для настроек)';
         } else if (rtInfo.active_name) {
           const low = rtInfo.active_name.toLowerCase();
           const ico = low.includes('cuda') ? '🟢 CUDA' : (low.includes('rocm') ? '🔴 ROCm' : '💻 CPU');
           engChip.textContent = ico + (rtInfo.active_version ? ' v' + rtInfo.active_version : '');
-          engChip.title = 'Активен движок: ' + rtInfo.active_name + ' (нажми, чтобы переключить на Vulkan)';
+          engChip.title = 'Активен движок: ' + rtInfo.active_name;
         } else {
-          engChip.textContent = '⚡ LM Studio';
+          engChip.textContent = '⚡ Локальный GPU';
         }
         engChip.onclick = () => {
           setModelMenu(false);
@@ -1450,7 +1454,7 @@ function renderModelMenu(st) {
       }
       const qCtx = $('#mmQuickCtx');
       if (qCtx && document.activeElement !== qCtx) {
-        const curCtx = clampContext(st.lms_context_length || st.context_tokens, 16384);
+        const curCtx = clampContext(isOllama ? st.context_tokens : (st.lms_context_length || st.context_tokens), 16384);
         const stdVals = ['2048', '4096', '8192', '16384', '32768', '65536', '131072'];
         let customOpt = qCtx.querySelector('option[data-custom="1"]');
         if (!stdVals.includes(String(curCtx))) {
@@ -1468,6 +1472,7 @@ function renderModelMenu(st) {
       }
       const openBtn = $('#mmOpenLoaderBtn');
       if (openBtn) {
+        openBtn.hidden = isOllama;
         openBtn.onclick = () => {
           setModelMenu(false);
           openLmsLoadModal(currentModel);
@@ -1475,6 +1480,7 @@ function renderModelMenu(st) {
       }
       const vkQuickBtn = $('#mmVulkanOneClickBtn');
       if (vkQuickBtn) {
+        vkQuickBtn.hidden = isOllama;
         vkQuickBtn.onclick = () => {
           setModelMenu(false);
           runVulkanGpuOneClick(vkQuickBtn, currentModel);
@@ -1653,7 +1659,7 @@ function renderModelMenu(st) {
     const keepScroll = list.scrollTop;
     list.innerHTML = '';
     if (!models.length) {
-      list.appendChild(node('div', 'mm-empty', 'Моделей нет — проверь LM Studio или провайдера.'));
+      list.appendChild(node('div', 'mm-empty', 'Моделей нет — скачай модель на вкладке 🦙 Ollama или выбери FreeLLMAPI.'));
     }
     const vision = new Set(ps.vision_models || []);
     const metaMap = ps.model_meta || {};
@@ -1666,10 +1672,10 @@ function renderModelMenu(st) {
         ? (meta.loadedContextLength >= 1024 ? Math.round(meta.loadedContextLength / 1024) + 'K' : meta.loadedContextLength)
         : '';
       const freeProvPrefix = (st.provider === 'freellmapi' && String(m).includes('/')) ? String(m).split('/', 1)[0] : '';
-      const stateBadge = st.provider === 'lmstudio'
+      const stateBadge = (st.provider === 'ollama' || st.provider === 'lmstudio')
         ? (isLoaded
-            ? '<span class="mm-state-pill loaded" title="Модель загружена в видеопамять">● ' + esc(loadedCtxTxt || 'VRAM') + '</span>'
-            : '<span class="mm-state-pill disk" title="Модель на диске (не загружена)">диск</span>')
+            ? '<span class="mm-state-pill loaded" title="Модель загружена в видеопамять GPU">● ' + esc(loadedCtxTxt || 'VRAM') + '</span>'
+            : '<span class="mm-state-pill disk" title="Модель на диске (загрузится при запросе)">диск</span>')
         : (freeProvPrefix ? '<span class="mm-state-pill disk" title="' + esc(m) + '">' + esc(freeProvPrefix) + '</span>' : '');
       const b = node('button', 'mm-model' + (on ? ' on' : ''),
         '<span class="mm-model-name">' + esc(shortModel(m)) + '</span>'
@@ -1814,8 +1820,9 @@ async function _doRefreshState() {
         headUnload.disabled = true;
         headUnload.textContent = 'выгружается…';
         try {
-          await api('/api/lms/unload', { model: '' });
-          pushNotice('Модель выгружена из памяти', 'ok');
+          const unEndpoint = st.provider === 'ollama' ? '/api/ollama/unload' : '/api/lms/unload';
+          await api(unEndpoint, { model: '' });
+          pushNotice('Модель выгружена из видеопамяти', 'ok');
           await refreshState();
           if (currentView === 'lm') refreshLM();
         } catch (err) { alert(err.message); }
@@ -1833,8 +1840,9 @@ async function _doRefreshState() {
       drawerUnload.onclick = async () => {
         drawerUnload.disabled = true;
         try {
-          await api('/api/lms/unload', { model: '' });
-          pushNotice('Модель выгружена из памяти', 'ok');
+          const unEndpoint = st.provider === 'ollama' ? '/api/ollama/unload' : '/api/lms/unload';
+          await api(unEndpoint, { model: '' });
+          pushNotice('Модель выгружена из видеопамяти', 'ok');
           await refreshState();
           if (currentView === 'lm') refreshLM();
         } catch (err) { alert(err.message); }
@@ -3603,6 +3611,10 @@ async function refreshLM() {
   if (typeof refreshOllamaPanel === 'function') {
     refreshOllamaPanel();
   }
+  const legacyEl = $('#legacyLmsBlock');
+  const showLegacy = !!(stateCache && (stateCache.lms_installed || stateCache.provider === 'lmstudio'));
+  if (legacyEl) legacyEl.hidden = !showLegacy;
+  if (!showLegacy) return;
   try {
     const data = await api('/api/lms/state');
     renderLM(data);
@@ -9538,8 +9550,8 @@ function buildCommandPaletteItems() {
     { ico: '🖱️', title: 'Вкладка: Click-QA (Проверка проекта кликами без test.py)', sub: 'clickqa', run: () => setView('clickqa') },
     { ico: '🚀', title: 'Click-QA: Проверить весь проект кликами и исправить', sub: 'автофикс без test.py', run: () => { setView('clickqa'); setTimeout(() => $('#cqaRunFullBtn')?.click(), 80); } },
     { ico: '⚡', title: 'Вкладка: FreeLLMAPI', sub: 'бесплатные токены', run: () => setView('freellmapi') },
-    { ico: '🧠', title: 'Вкладка: Ollama / LM Studio', sub: 'турбо GPU / модели', run: () => setView('lm') },
-    { ico: '🦙', title: 'Ollama: Турбо-оптимизация GPU + закрыть LM Studio', sub: 'Flash Attention + Q8 KV', run: () => { setView('lm'); setTimeout(() => $('#ollamaTurboBtn')?.click(), 80); } },
+    { ico: '🦙', title: 'Вкладка: Ollama (Локальные модели и VRAM)', sub: 'турбо GPU / модели', run: () => setView('lm') },
+    { ico: '⚡', title: 'Ollama: Включить турбо-профиль GPU', sub: 'Flash Attention + Q8 KV', run: () => { setView('lm'); setTimeout(() => $('#ollamaTurboBtn')?.click(), 80); } },
     { ico: '📊', title: 'Вкладка: Дашборд системы', sub: 'GPU / CPU / токены', run: () => setView('dashboard') },
     { ico: '🧩', title: 'Вкладка: Плагины', sub: 'мастерская', run: () => setView('plugins') },
     { ico: '🌐', title: 'Вкладка: Wi-Fi Кластер', sub: 'воркеры', run: () => setView('cluster') },
@@ -10086,7 +10098,7 @@ $('#ollamaTurboBtn')?.addEventListener('click', async () => {
       pushNotice('Ollama: ' + (res.error || 'ошибка запуска'), 'bad');
     }
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = '⚡ 1 клик: Турбо Ollama + Убить LM Studio'; }
+    if (btn) { btn.disabled = false; btn.textContent = '⚡ Турбо-профиль GPU'; }
   }
 });
 $('#ollamaStartBtn')?.addEventListener('click', async () => {
@@ -10145,7 +10157,7 @@ $('#cqaSendChatBtn')?.addEventListener('click', () => {
   }
   $('#input').focus();
   if (!st.provider_status || !st.provider_status.alive) {
-    pushNotice('локальный сервер моделей молчит — нажми «разбудить» на вкладке LM Studio или выбери ⚡ FreeLLMAPI рядом с полем ввода', 'warn');
+    pushNotice('сервер моделей спит — нажми «▶️ Запустить» на вкладке 🦙 Ollama или выбери ⚡ FreeLLMAPI рядом с полем ввода', 'warn');
   }
   setView(localStorage.getItem('lh.view') || 'chat');
 })();

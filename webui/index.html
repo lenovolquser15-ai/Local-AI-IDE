@@ -131,7 +131,7 @@
       <button class="view-tab" id="tabFiles" data-view="files">📁 Файлы</button>
       <button class="view-tab" id="tabClickQA" data-view="clickqa">🖱️ Click-QA</button>
       <button class="view-tab" id="tabPlugins" data-view="plugins">Плагины</button>
-      <button class="view-tab" id="tabLM" data-view="lm">🦙 Ollama / LM</button>
+      <button class="view-tab" id="tabLM" data-view="lm">🦙 Ollama</button>
       <button class="view-tab" id="tabFreeLLM" data-view="freellmapi">⚡ FreeLLMAPI</button>
       <button class="view-tab" id="tabDashboard" data-view="dashboard">Дашборд</button>
       <button class="view-tab" id="tabCluster" data-view="cluster">Кластер</button>
@@ -384,7 +384,7 @@
             </div>
             <span class="grow"></span>
             <span class="sec-chip" id="ollamaStatusChip">проверка…</span>
-            <button id="ollamaTurboBtn" class="primary small-btn" type="button" title="Включить Flash Attention + Q8_0 KV-кэш, закрыть фоновые процессы LM Studio (~660 МБ ОЗУ), перезапустить ollama serve и сделать Ollama активным движком">⚡ 1 клик: Турбо Ollama + Убить LM Studio</button>
+            <button id="ollamaTurboBtn" class="primary small-btn" type="button" title="Применить максимальную GPU-оптимизацию Ollama (Flash Attention + Q8_0 KV-кэш) и перезапустить сервер">⚡ Турбо-профиль GPU</button>
             <button id="ollamaStartBtn" class="ghost small-btn" type="button" title="Запустить фоновый сервер ollama serve без окна">▶️ Запустить</button>
             <button id="ollamaUnloadAllBtn" class="ghost small-btn" type="button" title="Мгновенно выгрузить все модели Ollama из видеопамяти GPU">🧹 Очистить VRAM</button>
             <button id="ollamaRefreshBtn" class="ghost small-btn" type="button" title="Обновить статус Ollama">↻</button>
@@ -415,6 +415,31 @@
           </div>
         </section>
 
+        <section class="plate">
+          <div class="plate-title">⚙️ Контекст, Vision и Системный промпт</div>
+          <div class="lms-ctx-chips" id="lmPageCtxChips" style="margin-top:8px;">
+            <span class="page-sub" style="margin-right:4px;">Окно контекста Ollama:</span>
+            <button type="button" class="ctx-preset-pill" data-ctx="4096">4K</button>
+            <button type="button" class="ctx-preset-pill" data-ctx="8192">8K</button>
+            <button type="button" class="ctx-preset-pill" data-ctx="16384">16K</button>
+            <button type="button" class="ctx-preset-pill" data-ctx="32768">32K</button>
+            <button type="button" class="ctx-preset-pill" data-ctx="65536">64K</button>
+            <button type="button" class="ctx-preset-pill" data-ctx="131072">128K</button>
+          </div>
+          <div class="urlrow vision-row" style="margin-top:10px;">
+            <label class="file-pick">🖼️ Изображение для Vision<input type="file" id="visionFile" accept="image/png,image/jpeg,image/webp,image/gif" multiple></label>
+            <span class="page-sub" id="visionName">не выбрано</span>
+            <button id="visionClear" class="ghost" type="button">очистить</button>
+          </div>
+          <div class="settings-block" style="margin-top:12px;">
+            <div class="plate-title">Системный промпт</div>
+            <textarea id="systemPrompt" class="settings-text" rows="6" placeholder="Дополнительные правила для модели…"></textarea>
+            <button id="saveSystemPrompt" class="primary">Сохранить промпт</button>
+            <div class="page-sub">Добавляется к базовым правилам LocalHarness и инструментам.</div>
+          </div>
+        </section>
+
+        <div id="legacyLmsBlock" hidden>
         <div class="page-head">
           <div>
             <div class="page-title">LM Studio (Устаревший / Резерв)</div>
@@ -472,31 +497,14 @@
               </label>
               <label>TTL, сек <input id="lmTtl" class="small-field" type="number" min="0" step="60" placeholder="0 = выкл."></label>
             </div>
-            <div class="lms-ctx-chips" id="lmPageCtxChips">
-              <span class="page-sub" style="margin-right:4px;">Быстрый контекст:</span>
-              <button type="button" class="ctx-preset-pill" data-ctx="4096">4K</button>
-              <button type="button" class="ctx-preset-pill" data-ctx="8192">8K</button>
-              <button type="button" class="ctx-preset-pill" data-ctx="16384">16K</button>
-              <button type="button" class="ctx-preset-pill" data-ctx="32768">32K</button>
-              <button type="button" class="ctx-preset-pill" data-ctx="65536">64K</button>
-              <button type="button" class="ctx-preset-pill" data-ctx="131072">128K</button>
-            </div>
-            <div class="page-sub">Нажми «⚙️ Загрузить…» на любой карточке модели для выбора точного ползунка контекста, GPU Offload, Flash Attention и расчёта памяти как в LM Studio.</div>
             <div class="urlrow">
               <input type="text" id="lmQuery" class="field grow" placeholder="Поиск и скачивание GGUF модели (напр. qwen2.5-7b-instruct)">
               <button id="lmDownload" class="primary">Скачать</button>
             </div>
             <pre id="lmJobLog" class="joblog" hidden></pre>
-             <div class="urlrow vision-row"><label class="file-pick">Изображение для vision<input type="file" id="visionFile" accept="image/png,image/jpeg,image/webp,image/gif" multiple></label><span class="page-sub" id="visionName">не выбрано</span><button id="visionClear" class="ghost" type="button">очистить</button></div>
-             <div class="urlrow import-row"><input type="text" id="lmImportPath" class="field grow" placeholder="C:\\Models\\model.gguf — локальный файл с Hugging Face"><select id="lmImportMode" class="compact"><option value="copy">копировать</option><option value="hard-link">hard-link</option><option value="symbolic-link">symlink</option><option value="move">переместить</option></select><button id="lmImport" class="primary">Импортировать</button></div>
-             <div class="page-sub">Vision: прикрепи картинку к сообщению и выбери мультимодальную модель. Импорт использует официальный lms import.</div>
-            <div class="settings-block">
-              <div class="plate-title">Системный промпт</div>
-              <textarea id="systemPrompt" class="settings-text" rows="7" placeholder="Дополнительные правила для модели…"></textarea>
-              <button id="saveSystemPrompt" class="primary">Сохранить промпт</button>
-              <div class="page-sub">Добавляется к базовым правилам LocalHarness и инструментам.</div>
-            </div>
+            <div class="urlrow import-row"><input type="text" id="lmImportPath" class="field grow" placeholder="C:\\Models\\model.gguf — локальный файл с Hugging Face"><select id="lmImportMode" class="compact"><option value="copy">копировать</option><option value="hard-link">hard-link</option><option value="symbolic-link">symlink</option><option value="move">переместить</option></select><button id="lmImport" class="primary">Импортировать</button></div>
           </section>
+        </div>
         </div>
       </div>
     </section>
