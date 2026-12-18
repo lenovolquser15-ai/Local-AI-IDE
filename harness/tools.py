@@ -75,7 +75,7 @@ def kill_tree(pid):
     try:
         if os.name == "nt":
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                           capture_output=True, timeout=20)
+                           capture_output=True, timeout=20, creationflags=NO_WINDOW)
         else:
             os.killpg(os.getpgid(pid), 9)
     except Exception:

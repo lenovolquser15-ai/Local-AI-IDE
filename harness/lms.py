@@ -4,6 +4,7 @@
 downloaded models instead of an empty dropdown. Results are cached because a
 cold CLI call wakes the LM Studio daemon and can take tens of seconds.
 """
+import copy
 import json
 import os
 import shutil
@@ -18,18 +19,28 @@ OK_TTL = 30.0
 ERR_TTL = 60.0
 
 _CACHE = {"lock": threading.Lock(), "disk": None, "disk_at": 0.0, "disk_err": "",
-          "ps": None, "ps_at": 0.0, "ps_err": ""}
+          "ps": None, "ps_at": 0.0, "ps_err": "", "disk_key": None, "ps_key": None}
+_RUNTIME_CACHE = {"lock": threading.Lock(), "key": None, "at": 0.0, "value": None}
+
+
+def _provider(cfg):
+    return (cfg.get("providers") or {}).get("lmstudio") or {}
+
+
+def _cache_key(cfg):
+    prov = _provider(cfg)
+    return (prov.get("base_url"), prov.get("api_key"), prov.get("lms_cli"), lmstudio_home())
 
 
 def cli_path(cfg=None):
     cfg = load() if cfg is None else cfg
-    prov = (cfg.get("providers") or {}).get(cfg.get("provider")) or {}
+    prov = _provider(cfg)
     cli = prov.get("lms_cli")
     if cli and os.path.isfile(cli):
         return cli
     home = os.path.expanduser("~")
     executable = "lms.exe" if os.name == "nt" else "lms"
-    candidate = os.path.join(home, ".lmstudio", "bin", executable)
+    candidate = os.path.join(lmstudio_home(), "bin", executable)
     if os.path.isfile(candidate):
         return candidate
     cli = shutil.which("lms")
@@ -72,7 +83,7 @@ def run_cli(args, cfg=None, timeout=30):
         out = (proc.stdout or b"").decode("utf-8", "replace")
         if proc.returncode != 0:
             err = (proc.stderr or b"").decode("utf-8", "replace")
-            return None, (out or err)[:500]
+            return None, (err or out or "lms завершился с кодом %s" % proc.returncode)[:500]
         return out, ""
     except subprocess.TimeoutExpired:
         return None, "lms %s: таймаут %s с (демон LM Studio не отвечает)" % (args[0] if args else "", timeout)
@@ -102,115 +113,123 @@ def model_key(item):
 
 
 def disk_models(cfg=None, force=False, timeout=20):
+    cfg = load() if cfg is None else cfg
+    key = _cache_key(cfg)
     now = time.time()
     with _CACHE["lock"]:
         ttl = OK_TTL if not _CACHE["disk_err"] else ERR_TTL
-        if not force and _CACHE["disk"] is not None and now - _CACHE["disk_at"] < ttl:
+        if not force and _CACHE["disk_key"] == key and _CACHE["disk"] is not None and now - _CACHE["disk_at"] < ttl:
             return _CACHE["disk"], _CACHE["disk_err"]
     items, err = json_cli(["ls", "--json"], cfg, timeout)
     if not isinstance(items, list):
         items, err = [], err or "неожиданный ответ lms ls"
     with _CACHE["lock"]:
-        _CACHE.update(disk=items, disk_at=time.time(), disk_err=err)
+        _CACHE.update(disk=items, disk_at=time.time(), disk_err=err, disk_key=key)
     return items, err
 
 
 def loaded_models(cfg=None, force=False, timeout=20):
+    cfg = load() if cfg is None else cfg
+    key = _cache_key(cfg)
     now = time.time()
     with _CACHE["lock"]:
         ttl = OK_TTL if not _CACHE["ps_err"] else ERR_TTL
-        if not force and _CACHE["ps"] is not None and now - _CACHE["ps_at"] < ttl:
+        if not force and _CACHE["ps_key"] == key and _CACHE["ps"] is not None and now - _CACHE["ps_at"] < ttl:
             return _CACHE["ps"], _CACHE["ps_err"]
     items, err = json_cli(["ps", "--json"], cfg, timeout)
     if not isinstance(items, list):
         items, err = [], err or "неожиданный ответ lms ps"
-    if not items and not err:
+    if not items or err:
         http_items = _http_models(cfg)
-        if http_items:
-            items = http_items
+        # None is unavailable; an empty list is a verified, empty server.
+        if http_items is not None:
+            items, err = http_items, ""
     with _CACHE["lock"]:
         cache_ttl = OK_TTL if items else 4.0
-        _CACHE.update(ps=items, ps_at=time.time() - (OK_TTL - cache_ttl), ps_err=err)
+        _CACHE.update(ps=items, ps_at=time.time() - (OK_TTL - cache_ttl), ps_err=err, ps_key=key)
     return items, err
 
 
 def _http_models(cfg=None):
-    """Query LM Studio REST API for active models when lms ps is empty."""
-    prov = ((cfg or {}).get("providers") or {}).get((cfg or {}).get("provider", "lmstudio")) or {}
+    """Read active instances via native REST; None means the API is unavailable.
+
+    Never use /v1/models here: it also advertises JIT-unloaded disk models.
+    This fallback must not run disk CLI discovery (a cold daemon can block it).
+    """
+    cfg = load() if cfg is None else cfg
+    prov = _provider(cfg)
     base_url = prov.get("base_url") or "http://127.0.0.1:1234/v1"
     root_url = base_url.rstrip("/")
-    if root_url.endswith("/v1"):
-        root_url = root_url[:-3].rstrip("/")
+    for suffix in ("/api/v1", "/api/v0", "/v1"):
+        if root_url.endswith(suffix):
+            root_url = root_url[:-len(suffix)].rstrip("/")
+            break
 
     import urllib.request
     # Prefer native LM Studio REST API (/api/v1/models or /api/v0/models) which reports
     # exact load state; /v1/models lists all disk models even when JIT-unloaded.
     for ep in ("/api/v1/models", "/api/v0/models"):
         try:
-            req = urllib.request.Request(root_url + ep, headers={"User-Agent": "LocalHarness"})
+            headers = {"User-Agent": "LocalHarness"}
+            if prov.get("api_key"):
+                headers["Authorization"] = "Bearer %s" % prov["api_key"]
+            req = urllib.request.Request(root_url + ep, headers=headers)
             with urllib.request.urlopen(req, timeout=1.5) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                raw = data.get("models") if isinstance(data.get("models"), list) else (data.get("data") or [])
+                if not isinstance(data, dict):
+                    continue
+                raw = data.get("models", data.get("data"))
+                if not isinstance(raw, list):
+                    continue
                 loaded_items = []
-                try:
-                    disk, _ = disk_models(cfg)
-                    disk_map = {}
-                    for d in (disk or []):
-                        for k in ("modelKey", "path", "identifier", "indexedModelIdentifier"):
-                            if d.get(k):
-                                disk_map[str(d[k])] = d
-                except Exception:
-                    disk_map = {}
 
                 for m in raw:
                     if not isinstance(m, dict):
                         continue
                     mid = m.get("id") or m.get("key") or m.get("modelKey")
                     mtype = str(m.get("type") or "").lower()
-                    if not mid or mtype in ("embedding", "embeddings") or "embedding" in str(mid).lower():
+                    if not mid or not _chat_model(dict(m, identifier=mid)):
                         continue
                     loaded_inst = m.get("loaded_instances")
+                    caps = m.get("capabilities") or {}
+                    vision = caps.get("vision") if isinstance(caps, dict) else False
+                    tools = (caps.get("trained_for_tool_use") if isinstance(caps, dict)
+                             else "tool_use" in caps)
                     if isinstance(loaded_inst, list):
-                        is_loaded = len(loaded_inst) > 0
+                        instances = [inst for inst in loaded_inst if isinstance(inst, dict)]
                     else:
-                        is_loaded = m.get("state") == "loaded"
-                    if not is_loaded:
-                        continue
-                    d_meta = disk_map.get(mid) or {}
-                    inst_cfg = (loaded_inst[0].get("config") or {}) if (isinstance(loaded_inst, list) and loaded_inst and isinstance(loaded_inst[0], dict)) else {}
-                    inst_id = (loaded_inst[0].get("id") if (isinstance(loaded_inst, list) and loaded_inst and isinstance(loaded_inst[0], dict)) else None) or mid
-                    ctx_len = (m.get("loaded_context_length")
-                               or inst_cfg.get("context_length")
-                               or inst_cfg.get("contextLength")
-                               or d_meta.get("maxContextLength")
-                               or m.get("max_context_length"))
-                    quant = d_meta.get("quantization") or m.get("quantization")
-                    if not isinstance(quant, dict):
-                        quant = {"name": str(quant or "")}
-                    item = {
-                        "type": "llm",
-                        "identifier": inst_id,
-                        "modelKey": d_meta.get("modelKey") or mid,
-                        "path": d_meta.get("path") or mid,
-                        "displayName": d_meta.get("displayName") or m.get("display_name") or m.get("name") or mid,
-                        "architecture": m.get("arch") or m.get("architecture") or d_meta.get("architecture") or "",
-                        "quantization": quant,
-                        "sizeBytes": d_meta.get("sizeBytes") or m.get("size_bytes") or 0,
-                        "paramsString": d_meta.get("paramsString") or m.get("params_string") or "",
-                        "contextLength": ctx_len,
-                        "maxContextLength": d_meta.get("maxContextLength") or m.get("max_context_length"),
-                        "status": "loaded",
-                        "vision": mtype == "vlm" or bool(m.get("vision")) or bool(d_meta.get("vision")) or "vision" in str(mid).lower(),
-                        "trainedForToolUse": ("tool_use" in (m.get("capabilities") or [])
-                                              or bool(m.get("trained_for_tool_use"))
-                                              or bool(d_meta.get("trainedForToolUse"))),
-                    }
-                    loaded_items.append(item)
+                        instances = [{}] if m.get("state") == "loaded" else []
+                    for inst in instances:
+                        inst_cfg = inst.get("config")
+                        inst_cfg = inst_cfg if isinstance(inst_cfg, dict) else {}
+                        ctx_len = (_positive_int(inst_cfg.get("context_length"))
+                                   or _positive_int(inst_cfg.get("contextLength"))
+                                   or _positive_int(m.get("loaded_context_length")))
+                        quant = m.get("quantization")
+                        if not isinstance(quant, dict):
+                            quant = {"name": str(quant or "")}
+                        loaded_items.append({
+                            "type": "llm",
+                            "identifier": inst.get("id") or mid,
+                            "modelKey": mid,
+                            "path": m.get("path") or mid,
+                            "displayName": m.get("display_name") or m.get("name") or mid,
+                            "architecture": m.get("arch") or m.get("architecture") or "",
+                            "quantization": quant,
+                            "sizeBytes": m.get("size_bytes") or 0,
+                            "paramsString": m.get("params_string") or "",
+                            "contextLength": ctx_len,
+                            "config": dict(inst_cfg),
+                            "maxContextLength": m.get("max_context_length"),
+                            "status": "loaded",
+                            "vision": mtype == "vlm" or bool(m.get("vision")) or bool(vision),
+                            "trainedForToolUse": bool(tools) or bool(m.get("trained_for_tool_use")),
+                        })
                 return loaded_items
         except Exception:
             pass
 
-    return []
+    return None
 
 
 def _match_alias(val, selected):
@@ -262,7 +281,7 @@ def readiness(cfg):
         # Prefer an API identifier, but accept either exact disk-model alias or normalized path.
         keys = ("identifier", "modelKey", "path", "id", "displayName", "indexedModelIdentifier")
         model = next((item for key in keys
-                      for item in items if _match_alias(item.get(key), selected)), None)
+                      for item in items if _chat_model(item) and _match_alias(item.get(key), selected)), None)
     else:
         model = next((item for item in items if _chat_model(item)), None)
     result["loaded"] = model is not None
@@ -274,7 +293,10 @@ def readiness(cfg):
 
     config = model.get("config")
     config = config if isinstance(config, dict) else {}
-    actual = _positive_int(model.get("contextLength")) or _positive_int(config.get("contextLength"))
+    actual = (_positive_int(model.get("contextLength"))
+              or _positive_int(model.get("loaded_context_length"))
+              or _positive_int(config.get("contextLength"))
+              or _positive_int(config.get("context_length")))
     result["context_length"] = actual
     expected = max(_positive_int(cfg.get("context_tokens")) or 0,
                    _positive_int(cfg.get("lms_context_length")) or 0)
@@ -289,6 +311,8 @@ def readiness(cfg):
 def invalidate():
     with _CACHE["lock"]:
         _CACHE.update(disk_at=0.0, ps_at=0.0)
+    with _RUNTIME_CACHE["lock"]:
+        _RUNTIME_CACHE.update(key=None, at=0.0, value=None)
 
 
 def server_start(cfg=None, timeout=40):
@@ -417,6 +441,28 @@ def _read_backend_preferences(home=None):
 def list_runtimes(cfg=None):
     """Возвращает установленные и доступные движки LM Studio (Vulkan, CUDA 12, ROCm, CPU)."""
     home = lmstudio_home()
+    stamps = []
+    for rel in (os.path.join(".internal", "backend-preferences-v1.json"),
+                os.path.join(".internal", "internal-engine-index.json"),
+                os.path.join("extensions", "backends")):
+        try:
+            stat = os.stat(os.path.join(home, rel))
+            stamps.append((stat.st_mtime_ns, stat.st_size, stat.st_ino))
+        except OSError:
+            stamps.append(None)
+    key = (home, tuple(stamps))
+    # /api/state polls this even when the runtime picker is closed. Avoid parsing
+    # the engine index and scanning all installed backend versions on every poll.
+    with _RUNTIME_CACHE["lock"]:
+        if (_RUNTIME_CACHE["value"] is not None and _RUNTIME_CACHE["key"] == key
+                and time.monotonic() - _RUNTIME_CACHE["at"] < OK_TTL):
+            return copy.deepcopy(_RUNTIME_CACHE["value"])
+        result = _list_runtimes(home)
+        _RUNTIME_CACHE.update(key=key, at=time.monotonic(), value=result)
+        return copy.deepcopy(result)
+
+
+def _list_runtimes(home):
     prefs = _read_backend_preferences(home)
     active_name = ""
     active_version = ""

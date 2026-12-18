@@ -214,6 +214,7 @@ class LoadedModelCacheTests(unittest.TestCase):
         proc = subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"")
         with patch.dict(lms._CACHE, ps=None, ps_at=0, ps_err=""), \
                 patch.object(lms, "cli_path", return_value="mock-lms"), \
+                patch.object(lms, "_http_models", return_value=None), \
                 patch.object(lms.subprocess, "run", return_value=proc):
             result = lms.readiness({"provider": "lmstudio", "model": "chat"})
             self.assertIsNone(result["loaded"])
@@ -222,7 +223,8 @@ class LoadedModelCacheTests(unittest.TestCase):
 
     def test_readiness_reuses_existing_cli_snapshot_without_caching_diagnostics(self):
         model = {"type": "llm", "identifier": "chat", "contextLength": 4096}
-        with patch.dict(lms._CACHE, ps=[model], ps_at=time.time(), ps_err=""), \
+        cfg = {"provider": "lmstudio", "model": "chat", "context_tokens": 8192}
+        with patch.dict(lms._CACHE, ps=[model], ps_at=time.time(), ps_err="", ps_key=lms._cache_key(cfg)), \
                 patch.object(lms, "json_cli", side_effect=AssertionError("unexpected CLI call")):
             result = lms.readiness({"provider": "lmstudio", "model": "chat", "context_tokens": 8192})
             self.assertTrue(result["warnings"])

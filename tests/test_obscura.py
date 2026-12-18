@@ -92,7 +92,7 @@ def test_toolkit_browser_obscura_engine(monkeypatch):
 
 def test_server_obscura_endpoint_and_state(monkeypatch):
     monkeypatch.setattr(server_mod.dnsfix, "resolve", lambda host: "1.1.1.1")
-    monkeypatch.setattr(server_mod, "cached_provider_status", lambda cfg: {"alive": True, "label": "test", "models": []})
+    monkeypatch.setattr(server_mod, "cached_provider_status", lambda cfg, force=False: {"alive": True, "label": "test", "models": []})
 
     holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     holder.bind(("127.0.0.1", 0))

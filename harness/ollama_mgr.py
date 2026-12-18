@@ -131,11 +131,13 @@ def build_optimal_env(cfg=None):
     env["OLLAMA_NUM_PARALLEL"] = parallel
     env["OLLAMA_MAX_LOADED_MODELS"] = "1"
     env["OLLAMA_KEEP_ALIVE"] = keep_alive
+    env["OLLAMA_CONTEXT_LENGTH"] = str(config_mod.normalize_context(cur.get("context_tokens"), 16384))
     exe = find_binary(cur)
     if exe:
         lib_dir = os.path.join(os.path.dirname(exe), "lib", "ollama")
-        has_vk = os.path.isdir(os.path.join(lib_dir, "vulkan"))
-        has_cuda = os.path.isdir(os.path.join(lib_dir, "cuda_v13")) or os.path.isdir(os.path.join(lib_dir, "cuda_v12"))
+        has_vk = os.path.isfile(os.path.join(lib_dir, "vulkan", "ggml-vulkan.dll"))
+        has_cuda = any(os.path.isfile(os.path.join(lib_dir, version, "ggml-cuda.dll"))
+                       for version in ("cuda_v13", "cuda_v12"))
         if has_vk and not has_cuda:
             env["OLLAMA_VULKAN"] = "1"
     return env
@@ -144,7 +146,7 @@ def build_optimal_env(cfg=None):
 def persist_windows_user_env(cfg=None):
     """Persist optimal Ollama environment variables in HKCU\\Environment via `setx` / PowerShell."""
     env_vals = build_optimal_env(cfg)
-    keys = ["OLLAMA_FLASH_ATTENTION", "OLLAMA_KV_CACHE_TYPE", "OLLAMA_NUM_PARALLEL", "OLLAMA_MAX_LOADED_MODELS", "OLLAMA_KEEP_ALIVE"]
+    keys = ["OLLAMA_FLASH_ATTENTION", "OLLAMA_KV_CACHE_TYPE", "OLLAMA_NUM_PARALLEL", "OLLAMA_MAX_LOADED_MODELS", "OLLAMA_KEEP_ALIVE", "OLLAMA_CONTEXT_LENGTH"]
     if env_vals.get("OLLAMA_VULKAN") == "1":
         keys.append("OLLAMA_VULKAN")
     applied = {}
@@ -550,16 +552,27 @@ def load_model(model_name, cfg=None):
     if not srv.get("alive"):
         return srv
     keep_alive = str(cur.get("ollama_keep_alive") or "15m")
-    ctx_len = config_mod.normalize_context(cur.get("context_tokens"), 16384)
+    from . import ollama_tuning
+    options = ollama_tuning.load_options(cur)
+    ollama_tuning.apply_cpu_budget(cur, force=True)
     try:
         r = _HTTP.post(
             api_root(cur) + "/api/generate",
-            json={"model": clean, "prompt": "", "stream": False, "keep_alive": keep_alive, "options": {"num_ctx": ctx_len}},
+            json={"model": clean, "prompt": "", "stream": False, "keep_alive": keep_alive, "options": options},
             timeout=(2.0, 120.0),
         )
         if r.status_code >= 400:
             return {"ok": False, "error": f"HTTP {r.status_code}: {(r.text or '')[:240]}"}
-        return {"ok": True, "model": clean, "loaded": True}
+        cpu = ollama_tuning.apply_cpu_budget(cur, force=True)
+        _models, running = list_models_and_ps(cur)
+        actual = next((row for row in running if row["name"] == clean), None)
+        warnings = []
+        if ollama_tuning.profile(cur)["enabled"] and not cpu.get("applied"):
+            warnings.append("CPU affinity не применена; передано только число потоков. Проверьте права и локальный сервер.")
+        if actual and actual.get("gpu_offload_pct", 0) < 95 and options.get("num_gpu", -1) != 0:
+            warnings.append("Часть памяти модели вне GPU. Меньший контекст или batch может уменьшить CPU offload.")
+        return {"ok": True, "model": clean, "loaded": True, "options": options,
+                "cpu_budget": cpu, "actual": actual, "warnings": warnings}
     except requests.RequestException as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -598,6 +611,7 @@ def delete_model(model_name, cfg=None):
 
 
 def status(cfg=None):
+    from . import ollama_tuning, thermal
     cur = cfg if isinstance(cfg, dict) else config_mod.load()
     exe = find_binary(cur)
     alive, ver = is_alive(cur)
@@ -624,6 +638,11 @@ def status(cfg=None):
             "num_parallel": int(cur.get("ollama_num_parallel") or 1),
             "keep_alive": str(cur.get("ollama_keep_alive") or "15m"),
         },
+        "load_profile": ollama_tuning.profile(cur),
+        "load_options": ollama_tuning.load_options(cur),
+        "context_tokens": config_mod.normalize_context(cur.get("context_tokens"), 16384),
+        "logical_cpus": os.cpu_count() or 1,
+        "gpu_sensor": thermal.get_cached_thermal(cur),
         "models": models,
         "running": running,
         "local_ggufs": discover_local_ggufs(),

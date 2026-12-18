@@ -25,6 +25,14 @@
       "desc": "Долговременные заметки агента: remember(text) и recall(query) по data/notes.md. Работает и в обычном чате, и в режиме цели.",
       "file": "notes.py",
       "tools": ["note_add", "note_find"]
+    },
+    {
+      "id": "lookatmyquant",
+      "name": "LookAtMyQuant",
+      "version": "1.0",
+      "desc": "Рантайм lamq (CUDA): установка из GitHub, запуск OpenAI-совместимого сервера, статус моделей и тестовый промпт. Добавляет провайдер «LookAtMyQuant (CUDA)».",
+      "file": "lookatmyquant.py",
+      "tools": ["lmq_status", "lmq_install", "lmq_start", "lmq_stop", "lmq_test"]
     }
   ]
 }

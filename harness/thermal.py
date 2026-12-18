@@ -1,4 +1,5 @@
 """GPU thermal monitoring, token pacing (throttling), and emergency cooldown/unload."""
+import atexit
 import json
 import os
 import shutil
@@ -147,8 +148,11 @@ def stop_sensor_stream():
                 proc.kill()
             except Exception:
                 pass
-    if th is not None:
+    if th is not None and th is not threading.current_thread():
         th.join(timeout=1.5)
+
+
+atexit.register(stop_sensor_stream)
 
 _COOLDOWN_STATE = {
     "active": False,

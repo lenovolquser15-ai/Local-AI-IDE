@@ -1155,7 +1155,7 @@ class Agent:
         return True
 
     def _sync_context_window(self):
-        """Автоопределение размера контекста из LM Studio и адаптация порогов сжатия на лету."""
+        """Определение фактического контекста провайдера и адаптация порогов сжатия."""
         try:
             detected = self.llm.detect_context_length(self.llm.model)
             if detected and detected >= 2048:
@@ -1167,9 +1167,11 @@ class Agent:
                 if abs(self.window_units - old_units) > 100:
                     text = "окно модели определено: %d токенов" % detected
                     if configured and detected < configured * 0.9:
-                        text += (" — LM Studio загрузил её с меньшим контекстом, чем настроено (%d). "
+                        provider = (self.cfg.get("providers", {}).get(self.cfg.get("provider"), {}).get("label")
+                                    or self.cfg.get("provider") or "Сервер")
+                        text += (" — %s загрузил модель с меньшим контекстом, чем настроено (%d). "
                                  "Перезагрузи модель с нужным контекстом, иначе история будет сжиматься раньше."
-                                 % configured)
+                                 % (provider, configured))
                     self.bridge.emit({"type": "notice", "text": text})
         except Exception:
             pass

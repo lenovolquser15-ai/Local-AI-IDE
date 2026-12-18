@@ -109,7 +109,7 @@ def test_http_gzip_etag_304_and_ollama_endpoints(isolated_env):
     base = f"http://127.0.0.1:{port}"
     try:
         # 1. Static asset Gzip compression + ETag
-        raw_js_len = os.path.getsize(os.path.join(ROOT, "webui", "app.js"))
+        raw_js_len = os.path.getsize(os.path.join(ROOT, "harness", "webui", "app.js"))
         req_gz = urllib.request.Request(base + "/app.js", headers={"Accept-Encoding": "gzip"})
         with urllib.request.urlopen(req_gz, timeout=8) as r:
             assert r.headers.get("Content-Encoding") == "gzip"

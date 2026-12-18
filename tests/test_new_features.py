@@ -126,6 +126,8 @@ def test_lan_toggle_rebinds_server_without_restart():
         wait_state(lambda st: st.get("lan_access") is False)
         assert server_mod.bind_address(server_mod.load())[0] == "127.0.0.1"
     finally:
+        # The last LAN change requests a rebind, not a permanent shutdown.
+        server_mod._RESTART.clear()
         fn = server_mod._RESTARTER["fn"]
         if fn is not None:
             fn()

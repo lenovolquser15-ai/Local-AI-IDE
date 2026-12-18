@@ -4,13 +4,29 @@
 > tool use (shell, files, browser via CDP, multi-engine web search), goal mode with
 > automatic context compaction, session history with Markdown export, Windows build via PyInstaller.
 >
-> **Quick start (Windows):** download `LocalHarness-Setup-v1.0.9.exe` from
+> **Quick start (Windows):** download `LocalHarness-Setup-v1.09.exe` from
 > [Releases](https://github.com/lenovolquser15-ai/Local-AI-IDE/releases) (or use the portable zip),
-> install LM Studio and load a model. The UI opens at `http://127.0.0.1:7788`.
+> install Ollama (рекомендуется) or LM Studio and load a model. The UI opens at `http://127.0.0.1:7788`.
 > From source: Python 3.10+, deps from `requirements.txt`, `python -m harness serve`.
 > Documentation below is in Russian.
 >
 > **Telegram-канал:** [t.me/RemingOstai](https://t.me/RemingOstai)
+
+## Скриншоты (v1.09)
+
+![Чат LocalHarness v1.09: Ollama как основной движок, история демо-чатов и ответ ассистента](docs/screenshots/v1.09/ui-chat.png)
+
+![Ollama: нативный центр управления, Turbo-профиль GPU, Flash Attention, KV q8_0 и профиль загрузки CPU/GPU](docs/screenshots/v1.09/ui-ollama.png)
+
+![Click-QA: живой проклик интерфейса в Chrome/Edge, перехват JS-ошибок и отчёт без test.py](docs/screenshots/v1.09/ui-click-qa.png)
+
+![Командная палитра Ctrl+K: вкладки, чаты и быстрые действия](docs/screenshots/v1.09/ui-command-palette.png)
+
+![Плагины: LookAtMyQuant, Click-QA и горячее редактирование кода](docs/screenshots/v1.09/ui-plugins.png)
+
+![Linger: вкладка-лаунчер с клонированием, зависимостями и health-проверкой портов](docs/screenshots/v1.09/ui-linger.png)
+
+![LookAtMyQuant (CUDA) в списке провайдеров чата](docs/screenshots/v1.09/ui-lookatmyquant.png)
 
 ## Скриншоты (v1.0.8)
 
@@ -40,12 +56,76 @@
 
 ![Настройки в шторке: Голос 2.0 (запись WAV-клона с микрофона, скорость и тон), локальная база знаний RAG, MCP-серверы и термозащита GPU](docs/screenshots/ui-settings.png)
 
+## Что нового в v1.09
+
+- **🦙 Ollama — основной локальный движок**: нативный `/api/chat` вместо OpenAI-совместимого слоя (изображения, tool calls, reasoning и точный счётчик токенов), явный `num_ctx` в каждом запросе, автозагрузка выбранной модели и скрытие не установленного LM Studio из интерфейса.
+- **🎛️ Нативный центр управления Ollama**: отдельная вкладка с Turbo-профилем GPU (Flash Attention + KV `q8_0`), запуском `ollama serve` в фоне, очисткой VRAM, загрузкой моделей и отдельным профилем загрузки — CPU affinity, потоки, GPU-слои, контекст, batch и порог температуры GPU.
+- **🖱️ Click-QA — проверка проекта кликами**: плагин и вкладка для живого проклика вкладок, кнопок, форм и модалок через Chrome/Edge CDP с перехватом JS-ошибок, Promise и HTTP 4xx/5xx, без создания `test.py` в проекте. Плюс скан Python/JS/HTML/JSON в памяти и хирургический автофикс.
+- **🔎 Командная палитра и поиск**: `Ctrl+K` — переход к вкладкам, чатам и действиям; поиск по содержимому чатов; IDE-поиск по файлам `Ctrl+Shift+F`; проверка синтаксиса Python/JSON в редакторе и окно горячих клавиш.
+- **🩺 Диагностика кода и экспорт**: экспорт сессии в JSON, кнопка «Диагностика» на дашборде (системный JSON без секретов), поиск по сессиям, HTTP-заголовки безопасности и лимит 50 МБ, повторы LLM при 502/503/504.
+- **🧠 LM Studio REST**: при недоступном или пустом `lms ps` харнес читает `/api/v1/models` и `/api/v0/models`, различает загруженные экземпляры, берёт фактический контекст и возможности vision/tool use; кэш разделён по адресу, ключу, CLI и `LMSTUDIO_HOME`.
+- **🕯️ Linger**: вкладка-лаунчер для отдельного приложения Linger — клонирование/обновление, зависимости, запуск/остановка, health-проверка портов и подсказка OpenAI-совместимого endpoint текущего провайдера.
+- **🧬 LookAtMyQuant**: плагин `lookatmyquant.py` с инструментами `lmq_status`, `lmq_install`, `lmq_start`, `lmq_stop`, `lmq_test` и провайдером «LookAtMyQuant (CUDA)».
+- **⚡ В сборку также входят возможности v1.0.9**: встроенный плагин FreeLLMAPI (auto-ротация провайдеров, SSE-стриминг, меню моделей), интеграция Node-шлюза `:3001` и проверка обновлений с бейджем в шапке.
+
 ## Что нового в v1.0.9
 
 - **⚡ Авторский плагин FreeLLMAPI из коробки**: нативная интеграция бесплатных провайдеров (Groq, Cerebras, Gemini, OpenRouter `:free`, Mistral, GitHub Models, NVIDIA NIM, SambaNova, HuggingFace и пользовательские OpenAI-совместимые шлюзы) с режимами `auto` / `auto:coder` / `auto:smart` / `auto:fast` / `auto:balanced`, потоковым SSE-стримингом ответов, авто-ротацией и 429 failover.
 - **🧠 Удобное меню моделей и отдельная вкладка «⚡ FreeLLMAPI»**: быстрый выбор `auto` или любой конкретной модели прямо рядом с основным селектором чата, раздельный учёт **доступных токенов (бюджет/остаток пула)** и **использованных токенов**, статистика по каждой модели и провайдеру, параллельная проверка всех ключей с замером задержки (мс) и карточка быстрого старта за 30 секунд.
 - **🚀 Интеграция оригинального Node.js-шлюза `tashfeenahmed/freellmapi` (`:3001`)**: установка, сборка с генерацией `ENCRYPTION_KEY`, запуск/остановка в 1 клик, опциональный автозапуск `:3001` вместе с LocalHarness и автосинхронизация единого ключа `freellmapi-…` на локальном хосте.
 - **⬆️ Проверка обновлений и укрепление ядра**: неблокирующая проверка новых релизов на GitHub (`/api/update/check`) с бейджем в шапке, прямой обход DNS для `127.0.0.1`/`localhost` в `dnsfix` и кэшированный опрос шлюза в `/api/state`.
+
+## Интеграции: LookAtMyQuant и Linger
+
+### LookAtMyQuant — плагин `lookatmyquant.py`
+
+[LookAtMyQuant](https://github.com/ShinMegamiBoson/lookatmyquant) — компилятор
+квантования и CUDA/MLX-рантайм для trellis-моделей. В LocalHarness он подключён
+как обычный плагин (`plugins/lookatmyquant.py`, есть в каталоге) и даёт агенту
+пять инструментов:
+
+| инструмент | что делает |
+|---|---|
+| `lmq_status` | установленная версия, наличие `lamq` в PATH, живой сервер, модели из `/v1/models`, имя GPU |
+| `lmq_install` | `git clone/pull` в `data\lookatmyquant` и `pip install -e lookatmyquant[cuda]` в фоне (лог — `data\jobs\lookatmyquant.log`) |
+| `lmq_start` | поднимает `lamq serve <pack> --device cuda --port 8098` и прописывает провайдер в `config.json` |
+| `lmq_stop` | гасит дерево процессов сервера (в том числе чужой процесс на порту) |
+| `lmq_test` | короткий запрос в `/v1/chat/completions` и ответ модели |
+
+В списке провайдеров чата появился **LookAtMyQuant (CUDA)**
+(`http://127.0.0.1:8098/v1`, ключ `lamq`). После `lmq_start` выбери его и модель
+из `/v1/models` — стриминг, tool calls и reasoning-канал работают через обычный
+OpenAI-протокол харнеса.
+
+Настройки плагина (вкладка «Плагины»): папка репозитория, Python, порт,
+устройство (`cuda` / `cuda:0` / `mlx`), пакет модели (`3.9GB`, `5.4GB`,
+`8.9GB`, `11.2GB`…), контекст и дополнительные аргументы `lamq serve`.
+Нужны NVIDIA GPU (Ampere+ для нативного движка) и Python 3.10+; установка
+тяжёлая, потому идёт в фоне.
+
+### Linger — вкладка «🕯️ Linger»
+
+[Linger](https://github.com/simplexai-labs/linger) — отдельное приложение
+(React + Go + Node + PostgreSQL + LiveKit), его нельзя встроить внутрь
+Python-харнеса. LocalHarness выступает компаньоном-лаунчером:
+
+- **Клонировать/обновить** — `git clone --depth 1` в `data\linger` (или свою папку)
+  и создание `.env` из `.env.example`;
+- **Зависимости** — `pnpm install --frozen-lockfile` (при неудаче — обычный `pnpm install`);
+- **Запустить** — `pnpm dev:windows` (на Linux/macOS — `pnpm dev`) с health-проверкой
+  портов 3000 (веб), 8080 (TeamHub), 4319 (Node Services), 4321 (Document Runtime)
+  и PostgreSQL;
+- **Остановить** — снимает дерево процессов целиком;
+- **Открыть Linger** — веб-интерфейс `http://127.0.0.1:3000/`.
+
+Перед запуском нужен PostgreSQL: `docker compose up -d postgres` в папке Linger
+или свой `TEAMHUB_DATABASE_URL` в `.env`. Вкладка показывает, чего не хватает
+(git, Node.js ≥ 26, pnpm, зависимости, база), и подсказывает OpenAI-совместимый
+endpoint текущего провайдера LocalHarness — его можно вставить в Linger в
+**Settings › Models**, чтобы оба приложения работали на одной локальной модели.
+Логи установки и запуска — `data\jobs\linger.log`. Проверки:
+`tests/test_linger_and_lmq.py`.
+
 
 ## Что нового в v1.0.8.2
 
@@ -122,7 +202,7 @@
 
 | как | что делает |
 |---|---|
-| `LocalHarness-Setup-v1.0.8.2.exe` (из Releases) | установщик: без прав администратора, ярлык в меню Пуск, опциональный автозапуск; обновление и удаление не трогают `data` и `config.json` |
+| `LocalHarness-Setup-v1.09.exe` (из Releases) | установщик: без прав администратора, ярлык в меню Пуск, опциональный автозапуск; обновление и удаление не трогают `data` и `config.json` |
 | `LocalHarness.exe` (после сборки) или `lh.cmd` | поднимает сервер на `127.0.0.1:7788` и открывает окно Chrome в режиме приложения |
 | `python -m harness serve` | то же из исходников |
 | `python -m harness cli "сделай X"` | разовый запрос в терминале |
@@ -380,6 +460,9 @@ DuckDuckGo html-версию, когда обычные HTTP-запросы ло
 Проверка: `python tests/test_images_and_hangs.py` (команда на stdin, таймаут с деревом, ssh без пароля).
 
 ## Параметры контекста LM Studio
+
+Снижение фоновой нагрузки харнеса и повторяемый замер скорости LM Studio:
+[docs/performance.md](docs/performance.md).
 
 `context_tokens` — лимит истории, которую LocalHarness отправляет модели после сжатия. Он не меняет уже загруженную модель. `lms_context_length` — длина контекста при следующей загрузке через `lms load`; после изменения параметра модель нужно выгрузить и загрузить заново. По умолчанию оба значения — `16384`, допустимый диапазон — `512–262144`; `max_tokens` — `64–32768`. Значения вне диапазона и мусор в полях зажимаются на сервере и в интерфейсе, в ответе `/api/config` приходит предупреждение с фактическим числом.
 

@@ -12,7 +12,6 @@ import base64
 import json
 import os
 import sys
-import tempfile
 import threading
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -58,6 +57,10 @@ def test_updater_version_compare():
     assert updater.is_newer("v1.2.0", "1.0.7") is True
     assert updater.is_newer("1.0.7", "1.0.7") is False
     assert updater.is_newer("1.0.6", "1.0.7") is False
+    # v1.09 style: '1.09' is newer than 1.0.11 and compares as major.minor.patch
+    assert updater.parse_version("v1.09") == (1, 9, 0, 4, 0)
+    assert updater.is_newer("v1.09", "1.0.11") is True
+    assert updater.is_newer("1.10", "v1.09") is True
 
 
 def test_updater_check_and_domain_guard():

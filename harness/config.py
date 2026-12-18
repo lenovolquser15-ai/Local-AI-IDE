@@ -38,6 +38,12 @@ DEFAULTS = {
             "api_key": "strata",
             "autostart": False,
         },
+        "lookatmyquant": {
+            "label": "LookAtMyQuant (CUDA)",
+            "base_url": "http://127.0.0.1:8098/v1",
+            "api_key": "lamq",
+            "autostart": False,
+        },
     },
     "workspace": "",
     "workspace_enabled": False,
@@ -64,6 +70,10 @@ DEFAULTS = {
     "ollama_kv_cache_type": "q8_0",
     "ollama_num_parallel": 1,
     "ollama_keep_alive": "15m",
+    "ollama_load_profile": {
+        "enabled": False, "cpu_pct": 50, "threads": 0,
+        "gpu_layers": -1, "batch": 256, "gpu_warn_pct": 75,
+    },
     "tool_profile": "full",
     "system_prompt": "",
     "ssh_profiles": {},
@@ -102,6 +112,12 @@ DEFAULTS = {
     "rag_auto_context": True,
     "rag_embedding_model": "",
     "mcp_servers": [],
+    "linger": {
+        "dir": "",
+        "web_port": 3000,
+        "autostart": False,
+        "node_major": 26,
+    },
     "voice_engine": "auto",
     "voice_xtts_url": "http://127.0.0.1:8020",
     "voice_preset": "ru_female_warm",
@@ -277,4 +293,3 @@ def save(cfg):
             json.dump(cfg, fh, ensure_ascii=False, indent=2)
         _CFG_CACHE["key"] = None
         _CFG_CACHE["cfg"] = None
-

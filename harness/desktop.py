@@ -276,6 +276,10 @@ class _Runtime:
             except Exception:
                 logging.exception("remote autostart failed")
             try:
+                self.server_module.autostart_ollama(self.cfg)
+            except Exception:
+                logging.exception("Ollama autostart failed")
+            try:
                 from . import dashboard as dashboard_mod
                 from . import scheduler as scheduler_mod
                 dashboard_mod.start()

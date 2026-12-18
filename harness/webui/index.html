@@ -137,6 +137,7 @@
       <button class="view-tab" id="tabCluster" data-view="cluster">Кластер</button>
       <button class="view-tab" id="tabSchedule" data-view="schedule">Расписание</button>
       <button class="view-tab" id="tabTrain" data-view="train">🧬 Обучение</button>
+      <button class="view-tab" id="tabLinger" data-view="linger">🕯️ Linger</button>
     </nav>
 
     <div id="modelWarning" class="model-warning" role="status" hidden></div>
@@ -380,7 +381,7 @@
           <div class="plate-title-row">
             <div>
               <div class="plate-title">🦙 Ollama — Нативный турбо-движок (~25 МБ ОЗУ, без Electron)</div>
-              <div class="page-sub" id="ollamaSubText">Лёгкий сервер Go + GPU (Flash Attention + Q8_0 KV-кэш: −50% VRAM без потери качества) вместо тяжёлого LM Studio.</div>
+              <div class="page-sub" id="ollamaSubText">Нативный Ollama, Flash Attention и квантованный KV-кэш.</div>
             </div>
             <span class="grow"></span>
             <span class="sec-chip" id="ollamaStatusChip">проверка…</span>
@@ -389,6 +390,49 @@
             <button id="ollamaUnloadAllBtn" class="ghost small-btn" type="button" title="Мгновенно выгрузить все модели Ollama из видеопамяти GPU">🧹 Очистить VRAM</button>
             <button id="ollamaRefreshBtn" class="ghost small-btn" type="button" title="Обновить статус Ollama">↻</button>
           </div>
+
+          <fieldset id="ollamaLoadProfile" class="ollama-load-profile">
+            <legend>⚙️ Нагрузка при загрузке модели</legend>
+            <label><input id="ollamaProfileEnabled" type="checkbox"> Использовать профиль CPU / GPU</label>
+            <div class="ollama-load-fields">
+              <label>Доступная доля CPU для Ollama, %
+                <input id="ollamaCpuPct" class="field" type="number" min="10" max="100" step="5" value="50">
+              </label>
+              <label>Потоки CPU (0 = авто в пределах лимита)
+                <input id="ollamaThreads" class="field" type="number" min="0" max="1024" value="0">
+              </label>
+              <label>Слои на GPU (не % загрузки GPU)
+                <select id="ollamaGpuMode" class="field">
+                  <option value="-1">Авто — по доступной памяти</option>
+                  <option value="999">Все слои на GPU — нужна свободная VRAM</option>
+                  <option value="0">Только CPU</option>
+                  <option value="manual">Задать число слоёв</option>
+                </select>
+              </label>
+              <label>Число слоёв GPU (ручной режим)
+                <input id="ollamaGpuLayers" class="field" type="number" min="1" max="998" value="24" disabled>
+              </label>
+              <label>Контекст, токенов
+                <input id="ollamaLoadContext" class="field" type="number" min="512" max="262144" value="8192">
+              </label>
+              <label>Batch промпта (меньше = меньше пик памяти)
+                <select id="ollamaBatch" class="field">
+                  <option>32</option><option>64</option><option>128</option><option selected>256</option><option>512</option><option>1024</option><option>2048</option>
+                </select>
+              </label>
+              <label>Порог предупреждения GPU, % — НЕ ограничитель
+                <input id="ollamaGpuWarn" class="field" type="number" min="10" max="100" value="75">
+              </label>
+            </div>
+            <div class="page-sub">CPU ограничивается affinity только локального Ollama и его движка; остальные программы могут поднять общий CPU выше лимита. Задать жёсткие 75% загрузки GPU через Ollama нельзя. Доля модели в VRAM, занятая VRAM и загрузка GPU — разные показатели.</div>
+            <div class="urlrow" style="margin-top:8px;">
+              <button id="ollamaBalancedPreset" class="ghost small-btn" type="button">GPU-приоритет: CPU 50% / 8K</button>
+              <button id="ollamaSaveProfile" class="primary small-btn" type="button">Сохранить без загрузки</button>
+            </div>
+            <div id="ollamaProfileSummary" class="page-sub" aria-live="polite"></div>
+            <div id="ollamaLoadMetrics" class="page-sub" aria-live="polite"></div>
+            <div class="page-sub">Кнопка модели ниже сохраняет форму и применяет её при загрузке. «Все слои» может завершиться ошибкой нехватки VRAM; тогда уменьшите контекст / batch или верните «Авто». Flash Attention и KV-кэш из турбо-профиля требуют перезапуска сервера.</div>
+          </fieldset>
 
           <div class="ollama-grid">
             <div class="ollama-col">
@@ -1241,6 +1285,62 @@
             <button id="trainBenchGgufBtn" class="ghost small-btn" type="button" title="Замерить реальную скорость генерации tok/s через llama-bench">⚡ Замер tok/s</button>
           </div>
           <div id="trainQuantStatus" class="page-sub" style="margin-top:6px;"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="viewLinger" class="pageview" hidden>
+      <div class="page-inner sched-page">
+        <div class="page-head">
+          <div class="page-head-text">
+            <div class="page-title">🕯️ Linger — локальный персональный агент</div>
+            <div class="page-sub">Компаньон-лаунчер: клон репозитория, pnpm-зависимости, dev-стек и health-порты. Сам Linger остаётся отдельным приложением.</div>
+          </div>
+          <span class="grow"></span>
+          <div class="page-head-tools">
+            <button id="lingerOpenBtn" class="primary" type="button">↗ Открыть Linger</button>
+            <button id="lingerRefreshBtn" class="ghost" type="button">Обновить</button>
+          </div>
+        </div>
+
+        <div class="cluster-box">
+          <div class="plate-title-row">
+            <div class="plate-title">Состояние</div>
+            <span class="page-sub" id="lingerJobHint">—</span>
+          </div>
+          <div class="cluster-kpi-row" id="lingerChips"></div>
+          <div id="lingerMissing" class="page-sub"></div>
+        </div>
+
+        <div class="cluster-box">
+          <div class="plate-title">Управление</div>
+          <div class="sched-form-grid">
+            <input type="text" id="lingerDir" class="field" placeholder="Папка Linger (по умолчанию data\linger)">
+            <input type="number" id="lingerPort" class="field" min="1024" max="65535" value="3000" title="Порт веб-интерфейса Linger">
+          </div>
+          <div class="urlrow" style="margin-top:8px;">
+            <button id="lingerSaveDirBtn" class="ghost small-btn" type="button">💾 Сохранить папку</button>
+            <button id="lingerCloneBtn" class="primary small-btn" type="button">📥 Клонировать / обновить</button>
+            <button id="lingerDepsBtn" class="ghost small-btn" type="button">📦 Зависимости (pnpm)</button>
+            <button id="lingerStartBtn" class="primary small-btn" type="button">▶ Запустить</button>
+            <button id="lingerStopBtn" class="danger small-btn" type="button">⏹ Остановить</button>
+          </div>
+          <div class="page-sub" style="margin-top:6px;">Перед запуском нужен PostgreSQL: <code>docker compose up -d postgres</code> в папке Linger (или свой TEAMHUB_DATABASE_URL в .env).</div>
+        </div>
+
+        <div class="cluster-box">
+          <div class="plate-title">Локальная модель для Linger</div>
+          <div class="page-sub" id="lingerModelHint">—</div>
+          <div class="urlrow" style="margin-top:8px;">
+            <input type="text" id="lingerModelUrl" class="field grow monospace" readonly>
+            <button id="lingerCopyModelBtn" class="ghost small-btn" type="button">Копировать</button>
+          </div>
+          <div class="page-sub" style="margin-top:6px;">В Linger открой Settings › Models и укажи OpenAI-совместимый endpoint выше — тогда оба приложения используют одну локальную модель.</div>
+        </div>
+
+        <div class="cluster-box">
+          <div class="plate-title">Лог запуска</div>
+          <pre id="lingerLog" class="train-log">—</pre>
         </div>
       </div>
     </section>

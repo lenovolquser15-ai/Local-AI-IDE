@@ -2,9 +2,10 @@
 __pycache__/
 *.pyc
 
-# local data and config (never publish)
+# local data, user workspaces and config (never publish)
 data/
 work/
+projects/
 config.json
 config.backup*.json
 

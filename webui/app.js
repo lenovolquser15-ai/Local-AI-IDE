@@ -1310,6 +1310,7 @@ function setView(name) {
   if ($('#viewCluster')) $('#viewCluster').hidden = name !== 'cluster';
   if ($('#viewSchedule')) $('#viewSchedule').hidden = name !== 'schedule';
   if ($('#viewTrain')) $('#viewTrain').hidden = name !== 'train';
+  if ($('#viewLinger')) $('#viewLinger').hidden = name !== 'linger';
   if ($('#viewFiles')) $('#viewFiles').hidden = name !== 'files';
   if ($('#viewClickQA')) $('#viewClickQA').hidden = name !== 'clickqa';
   const composer = document.querySelector('.composer');
@@ -1337,6 +1338,8 @@ function setView(name) {
   } else if (typeof trainTimer !== 'undefined' && trainTimer) {
     clearTimeout(trainTimer); trainTimer = null;
   }
+  if (name === 'linger') refreshLinger();
+  else if (typeof lingerTimer !== 'undefined' && lingerTimer) { clearTimeout(lingerTimer); lingerTimer = null; }
   if (name === 'files' && typeof refreshIdeFiles === 'function') {
     refreshIdeFiles();
   }
@@ -5720,6 +5723,104 @@ if ($('#schedAddBtn')) {
   };
 }
 
+/* ---------- Linger companion launcher ---------- */
+let lingerTimer = null;
+let lingerLastUrl = '';
+
+function lingerChips(d) {
+  const box = $('#lingerChips');
+  if (!box) return;
+  box.innerHTML = '';
+  const add = (text, cls) => box.append(node('span', 'sec-chip ' + (cls || ''), esc(text)));
+  const git = d.git || {};
+  add(git.is_repo ? ('репозиторий · ' + (git.branch || 'main') + ' @ ' + (git.commit || '?')) : 'репозиторий не склонирован', git.is_repo ? 'ok' : 'warn');
+  add(d.node_modules ? 'зависимости ✓' : 'зависимости —', d.node_modules ? 'ok' : 'warn');
+  const t = d.tools || {};
+  add('git ' + (t.git ? '✓' : '—') + ' · node ' + (t.node ? (t.node_major || '?') : '—') + ' · pnpm ' + (t.pnpm ? '✓' : '—'), (t.git && t.node && t.pnpm) ? 'ok' : 'warn');
+  const s = d.services || {};
+  add('postgres ' + (s.postgres ? '✓' : '—'), s.postgres ? 'ok' : 'warn');
+  add('web ' + ((d.settings || {}).web_port || '?') + ' ' + (s.web ? '✓' : '—'), s.web ? 'ok' : 'info');
+  add('teamhub 8080 ' + (s.teamhub ? '✓' : '—'), s.teamhub ? 'ok' : '');
+  const job = d.job || {};
+  if (job.status && job.status !== 'idle') {
+    add('операция: ' + job.status + (job.step ? ' · ' + job.step : ''), job.status === 'error' ? 'danger' : (job.status === 'running' ? 'info' : 'ok'));
+  }
+}
+
+async function refreshLinger() {
+  try {
+    const d = await api('/api/linger/status');
+    if (!d || d.ok === false) return;
+    lingerLastUrl = d.url || '';
+    lingerChips(d);
+    const miss = d.missing || [];
+    const missEl = $('#lingerMissing');
+    if (missEl) missEl.textContent = miss.length ? ('Не хватает: ' + miss.join(' · ')) : 'Всё готово к запуску.';
+    const job = d.job || {};
+    const jobHint = $('#lingerJobHint');
+    if (jobHint) jobHint.textContent = job.status === 'running' ? ('⏳ ' + (job.step || 'работаю…')) : (d.running ? '● запущен' : '○ остановлен');
+    const dirEl = $('#lingerDir');
+    if (dirEl && document.activeElement !== dirEl) dirEl.value = d.dir || '';
+    const portEl = $('#lingerPort');
+    if (portEl && document.activeElement !== portEl) portEl.value = ((d.settings || {}).web_port || 3000);
+    const mh = d.model_hint || {};
+    const mhEl = $('#lingerModelHint');
+    if (mhEl) mhEl.textContent = (mh.label || mh.provider || '—') + (mh.model ? (' · ' + mh.model) : '') + ' → ' + (mh.base_url || '—');
+    const urlEl = $('#lingerModelUrl');
+    if (urlEl) urlEl.value = mh.base_url || '';
+    const logEl = $('#lingerLog');
+    if (logEl) logEl.textContent = job.log_tail || d.log_tail || '—';
+  } catch (e) {
+    console.warn('linger status failed:', e);
+  } finally {
+    if (lingerTimer) clearTimeout(lingerTimer);
+    if (currentView === 'linger') lingerTimer = setTimeout(refreshLinger, 5000);
+  }
+}
+
+async function lingerPost(path, payload, okText) {
+  try {
+    const r = await api(path, payload || {});
+    if (r && r.ok === false) pushNotice(r.error || 'Linger: ошибка', 'bad');
+    else pushNotice(okText || 'Готово', 'ok');
+    refreshLinger();
+    return r;
+  } catch (e) {
+    pushNotice(e.message || 'Linger: ошибка', 'bad');
+    return null;
+  }
+}
+
+if ($('#lingerRefreshBtn')) $('#lingerRefreshBtn').onclick = refreshLinger;
+if ($('#lingerOpenBtn')) {
+  $('#lingerOpenBtn').onclick = async () => {
+    if (!lingerLastUrl) await refreshLinger();
+    if (lingerLastUrl) window.open(lingerLastUrl, '_blank');
+  };
+}
+if ($('#lingerCopyModelBtn')) {
+  $('#lingerCopyModelBtn').onclick = async () => {
+    const val = ($('#lingerModelUrl') && $('#lingerModelUrl').value) || '';
+    if (!val) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      pushNotice('Endpoint скопирован', 'ok');
+    } catch (e) {
+      pushNotice('Не удалось скопировать', 'warn');
+    }
+  };
+}
+if ($('#lingerSaveDirBtn')) {
+  $('#lingerSaveDirBtn').onclick = () => lingerPost('/api/linger/save', {
+    dir: ($('#lingerDir') && $('#lingerDir').value.trim()) || '',
+    web_port: Number(($('#lingerPort') && $('#lingerPort').value) || 3000),
+  }, 'Папка сохранена');
+}
+if ($('#lingerCloneBtn')) $('#lingerCloneBtn').onclick = () => lingerPost('/api/linger/install', { action: 'clone' }, 'Клонирование/обновление запущено');
+if ($('#lingerDepsBtn')) $('#lingerDepsBtn').onclick = () => lingerPost('/api/linger/install', { action: 'deps' }, 'pnpm install запущен');
+if ($('#lingerStartBtn')) $('#lingerStartBtn').onclick = () => lingerPost('/api/linger/start', {}, 'Linger запускается');
+if ($('#lingerStopBtn')) $('#lingerStopBtn').onclick = () => lingerPost('/api/linger/stop', {}, 'Linger остановлен');
+
 /* ---------- Profile Backup Export / Import (.zip) ---------- */
 if ($('#bkExportBtn')) {
   $('#bkExportBtn').onclick = () => {
@@ -9877,6 +9978,64 @@ $('#cqaRunFixBtn')?.addEventListener('click', () => runClickQAAction('autofix'))
 
 /* ---------- Native Ollama Control Center ---------- */
 let ollamaJobTimer = null;
+let ollamaProfileDirty = false;
+let ollamaProfileReady = false;
+
+function fillOllamaProfile(p, context) {
+  if (!$('#ollamaProfileEnabled')) return;
+  $('#ollamaProfileEnabled').checked = !!p.enabled;
+  $('#ollamaCpuPct').value = p.cpu_pct ?? 50;
+  $('#ollamaThreads').value = p.threads ?? 0;
+  const layers = p.gpu_layers ?? -1;
+  $('#ollamaGpuMode').value = [-1, 0, 999].includes(layers) ? String(layers) : 'manual';
+  $('#ollamaGpuLayers').value = layers > 0 && layers < 999 ? layers : 24;
+  $('#ollamaGpuLayers').disabled = $('#ollamaGpuMode').value !== 'manual';
+  $('#ollamaLoadContext').value = context || 8192;
+  const batch = String(p.batch ?? 256);
+  const select = $('#ollamaBatch');
+  if (![...select.options].some((o) => o.value === batch)) select.add(new Option(batch, batch));
+  select.value = batch;
+  $('#ollamaGpuWarn').value = p.gpu_warn_pct ?? 75;
+}
+
+async function saveOllamaLoadProfile() {
+  const form = $('#ollamaLoadProfile');
+  if (!form) return;
+  for (const el of form.querySelectorAll('input')) {
+    if (!el.reportValidity()) throw new Error('Проверьте параметры профиля');
+  }
+  const mode = $('#ollamaGpuMode').value;
+  const result = await api('/api/ollama/profile', {
+    profile: {
+      enabled: $('#ollamaProfileEnabled').checked,
+      cpu_pct: Number($('#ollamaCpuPct').value),
+      threads: Number($('#ollamaThreads').value),
+      gpu_layers: Number(mode === 'manual' ? $('#ollamaGpuLayers').value : mode),
+      batch: Number($('#ollamaBatch').value),
+      gpu_warn_pct: Number($('#ollamaGpuWarn').value),
+    },
+    context_tokens: Number($('#ollamaLoadContext').value),
+  });
+  if (!result.ok) throw new Error(result.error || 'Не удалось сохранить профиль');
+  ollamaProfileDirty = false;
+  fillOllamaProfile(result.profile, result.context_tokens);
+  $('#ollamaProfileSummary').textContent = 'Сохранено. Параметры применятся при следующей загрузке / запросе; сейчас модель не перезагружалась.';
+  return result;
+}
+
+$('#ollamaLoadProfile')?.addEventListener('input', () => { ollamaProfileDirty = true; });
+$('#ollamaGpuMode')?.addEventListener('change', () => {
+  $('#ollamaGpuLayers').disabled = $('#ollamaGpuMode').value !== 'manual';
+});
+$('#ollamaBalancedPreset')?.addEventListener('click', () => {
+  fillOllamaProfile({ enabled: true, cpu_pct: 50, threads: 0, gpu_layers: 999, batch: 256, gpu_warn_pct: 75 }, 8192);
+  ollamaProfileDirty = true;
+  $('#ollamaProfileSummary').textContent = 'GPU-приоритет подготовлен, но ещё не сохранён и не загружен.';
+});
+$('#ollamaSaveProfile')?.addEventListener('click', async () => {
+  try { await saveOllamaLoadProfile(); await refreshState(); }
+  catch (err) { pushNotice(err.message || String(err), 'bad'); }
+});
 
 async function refreshOllamaPanel() {
   const chip = $('#ollamaStatusChip');
@@ -9895,11 +10054,23 @@ async function refreshOllamaPanel() {
     }
 
     const sub = $('#ollamaSubText');
+    if (!ollamaProfileDirty && st.load_profile) {
+      fillOllamaProfile(st.load_profile, st.context_tokens);
+      ollamaProfileReady = true;
+    }
+    const sensor = st.gpu_sensor || {};
+    const metrics = $('#ollamaLoadMetrics');
+    if (metrics) {
+      const util = sensor.utilization_pct;
+      metrics.textContent = 'Датчик GPU: ' + (util == null ? 'нет данных' : util + '% загрузки') +
+        (sensor.vram_total_mb ? ' · VRAM: ' + sensor.vram_used_mb + ' / ' + sensor.vram_total_mb + ' МБ' : '') +
+        (util != null && st.load_profile?.enabled && util > st.load_profile.gpu_warn_pct ? ' · Выше порога предупреждения (не жёсткий лимит)' : '');
+    }
     if (sub && st.tuning) {
       sub.textContent =
         'Flash Attention: ' + (st.tuning.flash_attention ? 'ВКЛ' : 'выкл') +
         ' · KV-кэш: ' + (st.tuning.kv_cache_type || 'q8_0').toUpperCase() +
-        ' (−50% VRAM) · Параллельность: ' + (st.tuning.num_parallel || 1) +
+        ' · Параллельность: ' + (st.tuning.num_parallel || 1) +
         ' · Keep-Alive: ' + (st.tuning.keep_alive || '15m');
     }
 
@@ -9915,7 +10086,7 @@ async function refreshOllamaPanel() {
           const card = document.createElement('div');
           card.className = 'ollama-model-card' + (isCur || m.loaded ? ' active' : '');
           const vramTag = m.loaded
-            ? ' · 🟢 В VRAM: ' + m.vram_mb + ' МБ (' + m.gpu_offload_pct + '% GPU)'
+            ? ' · В VRAM: ' + m.vram_mb + ' МБ (' + m.gpu_offload_pct + '% памяти модели, НЕ загрузки GPU)'
             : '';
           card.innerHTML =
             '<div class="ollama-card-top">' +
@@ -9931,21 +10102,32 @@ async function refreshOllamaPanel() {
           const useBtn = document.createElement('button');
           useBtn.type = 'button';
           useBtn.className = 'primary small-btn';
-          useBtn.textContent = m.loaded && isCur ? '✓ Активна в чате' : '⚡ Включить в чате';
+          useBtn.textContent = m.loaded && isCur ? '⚙️ Применить профиль / перезагрузить' : '⚡ Загрузить с профилем';
           useBtn.onclick = async () => {
             useBtn.disabled = true;
             useBtn.textContent = 'Загрузка в GPU…';
             try {
+              if (!ollamaProfileReady) throw new Error('Дождитесь загрузки настроек Ollama');
+              if (m.loaded && !confirm('Применить параметры и при необходимости перезагрузить модель? Текущую генерацию нужно сначала остановить.')) return;
+              await saveOllamaLoadProfile();
               const r = await api('/api/ollama/load', { model: m.name, activate: true });
               if (r.ok) {
-                pushNotice('Модель ' + m.name + ' загружена в GPU через Ollama', 'ok');
+                pushNotice('Модель ' + m.name + ' загружена с выбранными параметрами', 'ok');
+                (r.warnings || []).forEach((w) => pushNotice(w, 'warn'));
+                if ($('#ollamaProfileSummary')) $('#ollamaProfileSummary').textContent =
+                  'Применено: контекст ' + r.options.num_ctx + ', batch ' + r.options.num_batch +
+                  ', потоки ' + (r.options.num_thread || 'авто') +
+                  (r.cpu_budget?.applied ? ' · affinity: ' + r.cpu_budget.allowed_cpus.length + ' / ' + r.cpu_budget.logical_cpus + ' логических CPU' : ' · affinity не изменена');
                 await refreshState();
                 await refreshOllamaPanel();
               } else {
                 pushNotice('Ошибка Ollama: ' + (r.error || ''), 'bad');
               }
+            } catch (err) {
+              pushNotice(err.message || String(err), 'bad');
             } finally {
               useBtn.disabled = false;
+              useBtn.textContent = '⚙️ Загрузить с профилем';
             }
           };
           btns.appendChild(useBtn);

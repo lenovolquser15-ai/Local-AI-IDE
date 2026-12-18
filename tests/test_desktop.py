@@ -344,7 +344,11 @@ class DesktopTests(unittest.TestCase):
                                         label=label, callback=callback, **kw))
         with patch.dict(sys.modules, {"pystray": fake_tray}), \
                 patch.object(desktop, "_hide_owned_console", return_value=123) as hide, \
-                patch.object(desktop, "_restore_console") as restore:
+                patch.object(desktop, "_restore_console") as restore, \
+                patch.object(server.dashboard_mod, "start"), \
+                patch.object(server.dashboard_mod, "stop"), \
+                patch.object(server.scheduler_mod, "start"), \
+                patch.object(server.scheduler_mod, "stop"):
             desktop.run(cfg or {"host": "127.0.0.1", "port": 0}, open_browser=open_browser)
         restore.assert_called_once_with(123)
         hide.assert_called_once_with()
@@ -411,6 +415,21 @@ class DesktopTests(unittest.TestCase):
             self._run_tray(lambda icon: icon.menu[1].callback(icon, icon.menu[1]))
         failing.request_stop.assert_called_once_with()
         healthy.request_stop.assert_called_once_with()
+
+    def test_tray_autostarts_configured_ollama_without_loading_model(self):
+        cfg = {"host": "127.0.0.1", "port": 0, "provider": "ollama",
+               "providers": {"ollama": {"autostart": True}}}
+        with patch.object(server.ollama_mgr, "start_server") as start, \
+                patch.object(server.ollama_mgr, "load_model") as load:
+            def action(icon):
+                # The daemon starts asynchronously; wait for its thread, not the GPU.
+                for thread in threading.enumerate():
+                    if thread.name == "LH-ollama-start":
+                        thread.join(2)
+                icon.menu[1].callback(icon, icon.menu[1])
+            self._run_tray(action, cfg=cfg)
+        start.assert_called_once_with(cfg, 12.0)
+        load.assert_not_called()
 
     def test_exit_cancels_delayed_browser(self):
         def action(icon):

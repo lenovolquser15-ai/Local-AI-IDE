@@ -13,6 +13,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from .config import DATA_DIR, normalize_context
+from . import ollama_protocol
 
 PROTOCOL_CACHE = os.path.join(DATA_DIR, "protocol_cache.json")
 CHARS_PER_TOKEN = 3.6
@@ -306,7 +307,11 @@ class LLM:
                 return False
         try:
             t_out = (0.45, 2.0) if _is_loopback(self.base) else 4
-            _http_get(self.base + "/models", timeout=t_out)
+            resp = _http_get(self.base + "/models", headers=self.headers(), timeout=t_out)
+            try:
+                resp.raise_for_status()
+            finally:
+                resp.close()
             return True
         except Exception:
             return False
@@ -314,10 +319,25 @@ class LLM:
     def detect_context_length(self, model=None):
         """Автоопределение размера контекста из Ollama / LM Studio (GET /v1/models или CLI)."""
         target = model or self.model
+        if (self.cfg or {}).get("provider") == "lmstudio":
+            # /v1/models may expose the architecture maximum, not the loaded
+            # instance's context. Unknown is safer than an inflated budget.
+            try:
+                from . import lms
+                return lms.readiness(dict(self.cfg, model=target)).get("context_length")
+            except Exception:
+                return None
         if (self.cfg or {}).get("provider") == "ollama":
             try:
                 from . import ollama_mgr
                 _mods, running = ollama_mgr.list_models_and_ps(self.cfg)
+                wanted = normalize_context(self.cfg.get("context_tokens"), 16384)
+                current = next((r for r in running if r.get("name") == target), None)
+                # Native /api/chat will request this context too. Prepare it before
+                # the agent computes its compaction budget, not after the first turn.
+                if target and (not current or int(current.get("context_length") or 0) != wanted):
+                    if ollama_mgr.load_model(target, self.cfg).get("ok"):
+                        _mods, running = ollama_mgr.list_models_and_ps(self.cfg)
                 for r in running:
                     if (not target or r.get("name") == target) and int(r.get("context_length") or 0) > 512:
                         return int(r["context_length"])
@@ -337,14 +357,6 @@ class LLM:
                         return ctx
         except Exception:
             pass
-        if (self.cfg or {}).get("provider") == "lmstudio":
-            try:
-                from . import lms
-                readiness = lms.readiness(self.cfg)
-                if readiness.get("context_length"):
-                    return readiness["context_length"]
-            except Exception:
-                pass
         return None
 
     def _ensure_model(self):
@@ -367,10 +379,9 @@ class LLM:
             "max_tokens": self.cfg.get("max_tokens", 1500),
         }
         if (self.cfg or {}).get("provider") == "ollama":
-            ctx_len = normalize_context(self.cfg.get("context_tokens"), 16384)
-            eval_batch = max(64, min(int(self.cfg.get("lms_eval_batch") or 512), 2048))
+            from . import ollama_tuning
             body["keep_alive"] = str(self.cfg.get("ollama_keep_alive") or "15m")
-            body["options"] = {"num_ctx": ctx_len, "num_batch": eval_batch}
+            body["options"] = ollama_tuning.load_options(self.cfg)
         if stream:
             body["stream_options"] = {"include_usage": True}
         if protocol == "native" and tools:
@@ -501,15 +512,30 @@ class LLM:
                 body = dict(body, model=remote_node["model"])
         except Exception:
             pass
+        native_ollama = (self.cfg or {}).get("provider") == "ollama" and url == self.base + "/chat/completions"
+        if native_ollama:
+            from . import ollama_tuning
+            ollama_tuning.apply_cpu_budget(self.cfg)
+            url = self.base.rstrip("/").removesuffix("/v1") + "/api/chat"
+            try:
+                body = ollama_protocol.chat_payload(body)
+            except (ValueError, TypeError) as exc:
+                raise LLMError(str(exc)) from exc
         meter = self.meter
         conn_t = 1.5 if _is_loopback(url) else 15
         if not stream:
             resp = _http_post(url, headers=self.headers(), json=body, timeout=(conn_t, 900))
-            if resp.status_code >= 400:
-                raise LLMError("HTTP %s: %s%s" % (resp.status_code, resp.text[:600], self._model_hint(resp.text)))
-            resp.encoding = "utf-8"
-            self._capture_route_header(resp)
-            return self._finish_json_payload(resp.json(), emit_stream=False)
+            try:
+                if resp.status_code >= 400:
+                    raise LLMError("HTTP %s: %s%s" % (resp.status_code, resp.text[:600], self._model_hint(resp.text)))
+                resp.encoding = "utf-8"
+                self._capture_route_header(resp)
+                payload = resp.json()
+                if native_ollama:
+                    payload = ollama_protocol.completion_payload(payload)
+                return self._finish_json_payload(payload, emit_stream=False)
+            finally:
+                resp.close()
         result = {"role": "assistant", "content": "", "tool_calls": [], "reasoning": "", "finish_reason": ""}
         buffers = {}
         resp = _http_post(url, headers=self.headers(), json=body, stream=True, timeout=(conn_t, 900))
@@ -524,9 +550,12 @@ class LLM:
         resp.encoding = "utf-8"
         self._capture_route_header(resp)
         ctype = (resp.headers.get("content-type") or "").lower()
-        if "event-stream" not in ctype:
+        if "event-stream" not in ctype and not (native_ollama and "ndjson" in ctype):
             try:
-                return self._finish_json_payload(resp.json(), emit_stream=True)
+                payload = resp.json()
+                if native_ollama:
+                    payload = ollama_protocol.completion_payload(payload)
+                return self._finish_json_payload(payload, emit_stream=True)
             finally:
                 resp.close()
                 with self._active_lock:
@@ -540,15 +569,17 @@ class LLM:
         t_delay = 0.0
         try:
             for raw in resp.iter_lines(decode_unicode=True):
-                if not raw or not raw.startswith("data:"):
+                if not raw or (not native_ollama and not raw.startswith("data:")):
                     continue
-                data = raw[5:].strip()
+                data = raw.strip() if native_ollama else raw[5:].strip()
                 if data == "[DONE]":
                     break
                 try:
                     chunk = json.loads(data)
                 except ValueError:
                     continue
+                if native_ollama:
+                    chunk = ollama_protocol.response_chunk(chunk, index_offset=len(buffers))
                 if thermal_mod:
                     now = time.monotonic()
                     if now >= thermal_check_at:

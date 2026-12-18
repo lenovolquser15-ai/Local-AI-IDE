@@ -18,12 +18,17 @@ _DL_LOCK = threading.Lock()
 
 
 def parse_version(ver):
-    """Parse semver like '1.0.7', 'v1.1.0', '1.0.7-beta.1' into comparable tuple."""
+    """Parse versions like '1.0.7', 'v1.09', '1.1.0', '1.0.7-beta.1' into comparable tuples.
+
+    Two-part versions are supported for the v1.09 style: '1.09' is read as
+    major 1, minor 9, patch 0, so it sorts above 1.0.11.
+    """
     s = str(ver or "").strip().lstrip("vV")
-    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:[-.]?(alpha|beta|rc)\.?(\d*))?", s, re.I)
+    m = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?(?:[-.]?(alpha|beta|rc)\.?(\d*))?", s, re.I)
     if not m:
         return (0, 0, 0, 0, 0)
-    major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    major, minor = int(m.group(1)), int(m.group(2))
+    patch = int(m.group(3) or 0)
     pre_kind = (m.group(4) or "").lower()
     pre_num = int(m.group(5) or 0)
     # Stable release (no pre-release suffix) sorts higher than beta/rc

@@ -11,6 +11,9 @@ from . import config as config_mod
 from .config import SESSION_DIR
 
 LOCK = threading.RLock()
+_LIST_CACHE = {}
+_LIST_CACHE_DIR = None
+_LIST_CACHE_MAX = 1024
 
 
 def _session_dir():
@@ -60,6 +63,7 @@ def create(title="", workspace=""):
                         "title": title,
                         "workspace": ws,
                     }, ensure_ascii=False) + "\n")
+                _LIST_CACHE.pop(sid, None)
                 return sid
             except FileExistsError:
                 continue
@@ -71,6 +75,7 @@ def append(sid, record):
     record.setdefault("ts", time.time())
     with LOCK, open(_path(sid), "a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        _LIST_CACHE.pop(sid, None)
 
 
 def message(sid, role, content=None, tool_calls=None):
@@ -130,6 +135,7 @@ def set_title(sid, title):
                 fh.write((json.dumps(meta, ensure_ascii=False) + "\n").encode("utf-8"))
                 fh.write(rest)
             os.replace(tmp, path)
+            _LIST_CACHE.pop(sid, None)
         finally:
             if tmp and os.path.exists(tmp):
                 os.remove(tmp)
@@ -155,6 +161,7 @@ def set_workspace(sid, workspace=""):
                 fh.write((json.dumps(meta, ensure_ascii=False) + "\n").encode("utf-8"))
                 fh.write(rest)
             os.replace(tmp, path)
+            _LIST_CACHE.pop(sid, None)
         finally:
             if tmp and os.path.exists(tmp):
                 os.remove(tmp)
@@ -178,6 +185,7 @@ def delete(sid):
         if not os.path.isfile(path):
             return False
         os.remove(path)
+        _LIST_CACHE.pop(sid, None)
         return True
 
 
@@ -233,6 +241,7 @@ def truncate_from_user_turn(sid, user_turn_index=-1):
             for r in kept:
                 fh.write(json.dumps(r, ensure_ascii=False) + "\n")
         os.replace(tmp, path)
+        _LIST_CACHE.pop(sid, None)
 
         remaining_msgs = [r["msg"] for r in kept if r.get("t") == "msg"]
         return {
@@ -244,46 +253,63 @@ def truncate_from_user_turn(sid, user_turn_index=-1):
 
 
 def list_sessions(limit=None, query=""):
+    global _LIST_CACHE_DIR
     rows = []
     query = query.strip().casefold()
     with LOCK:
         sdir = _session_dir()
+        if sdir != _LIST_CACHE_DIR:
+            _LIST_CACHE.clear()
+            _LIST_CACHE_DIR = sdir
         if not os.path.isdir(sdir):
+            _LIST_CACHE.clear()
             return rows
+        seen = set()
         for name in os.listdir(sdir):
             if not name.endswith(".jsonl") or not valid_id(name[:-6]):
                 continue
             sid = name[:-6]
             path = os.path.join(sdir, name)
-            has_msgs = False
+            seen.add(sid)
             try:
-                with open(path, "r", encoding="utf-8") as fh:
-                    first = json.loads(fh.readline())
-                    for extra_line in fh:
-                        if '"t": "msg"' in extra_line or '"t":"msg"' in extra_line:
-                            has_msgs = True
-                            break
                 stat = os.stat(path)
+                stamp = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
+                cached = _LIST_CACHE.get(sid)
+                if cached is not None and cached[0] == stamp:
+                    row = cached[1]
+                else:
+                    has_msgs = False
+                    with open(path, "r", encoding="utf-8") as fh:
+                        first = json.loads(fh.readline())
+                        for extra_line in fh:
+                            if '"t": "msg"' in extra_line or '"t":"msg"' in extra_line:
+                                has_msgs = True
+                                break
+                    raw_title = (first.get("title") or "").strip()
+                    ws = normalize_ws(first.get("workspace") or "")
+                    row = {
+                        "id": sid,
+                        "title": raw_title or "Новый чат",
+                        "raw_title": raw_title,
+                        "untitled": not bool(raw_title),
+                        "has_messages": has_msgs,
+                        "workspace": ws,
+                        "workspace_name": workspace_label(ws),
+                        "created": first.get("created"),
+                        "mtime": stat.st_mtime,
+                        "bytes": stat.st_size,
+                    }
+                    if cached is not None or len(_LIST_CACHE) < _LIST_CACHE_MAX:
+                        _LIST_CACHE[sid] = (stamp, row)
             except (OSError, ValueError):
+                _LIST_CACHE.pop(sid, None)
                 continue
-            raw_title = (first.get("title") or "").strip()
-            title = raw_title or "Новый чат"
-            ws = normalize_ws(first.get("workspace") or "")
-            ws_name = workspace_label(ws)
-            if query and query not in (title + " " + raw_title + " " + sid + " " + ws + " " + ws_name).casefold():
+            if query and query not in (row["title"] + " " + row["raw_title"] + " " + sid
+                                       + " " + row["workspace"] + " " + row["workspace_name"]).casefold():
                 continue
-            rows.append({
-                "id": sid,
-                "title": title,
-                "raw_title": raw_title,
-                "untitled": not bool(raw_title),
-                "has_messages": has_msgs,
-                "workspace": ws,
-                "workspace_name": ws_name,
-                "created": first.get("created"),
-                "mtime": stat.st_mtime,
-                "bytes": stat.st_size,
-            })
+            rows.append(dict(row))
+        for sid in _LIST_CACHE.keys() - seen:
+            del _LIST_CACHE[sid]
     rows.sort(key=lambda row: row["mtime"], reverse=True)
     return rows[:limit] if limit is not None else rows
 

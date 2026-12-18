@@ -35,6 +35,7 @@ from . import voice as voice_mod
 from . import unsloth_trainer as train_mod
 from . import files as files_mod
 from . import local_sync as local_sync_mod
+from . import linger as linger_mod
 
 
 _OBSCURA_CACHE = {"key": None, "at": 0.0, "val": None}
@@ -343,6 +344,7 @@ def lms_cli(cfg):
 
 def lms_state(cfg):
     """Две плашки LM Studio: что в памяти (ps) и что на диске (ls --json) + оценка совместимости."""
+    cfg = dict(cfg, provider="lmstudio")
     base, alive, err = "", False, ""
     try:
         client = llm_mod.LLM(cfg)
@@ -538,35 +540,42 @@ def provider_status(cfg):
             "loadedContextLength": None,
         }
     for litem in (loaded_list or []):
+        if not lms_mod._chat_model(litem):
+            continue
         for cand_key, meta in model_meta.items():
-            if any(lms_mod._match_alias(litem.get(k), cand_key)
-                   for k in ("identifier", "modelKey", "path", "id", "displayName", "indexedModelIdentifier")):
+            if not meta.get("loaded") and any(lms_mod._match_alias(litem.get(k), cand_key)
+                    for k in ("identifier", "modelKey", "path", "id", "displayName", "indexedModelIdentifier")):
                 meta["loaded"] = True
                 meta["loadedContextLength"] = litem.get("contextLength")
                 meta["identifier"] = litem.get("identifier") or cand_key
-        lk = lms_mod.model_key(litem)
+        # Each API instance can have its own identifier and context. Keep them
+        # separately selectable instead of overwriting one disk-model entry.
+        lk = litem.get("identifier") or lms_mod.model_key(litem)
         if lk and lk not in model_meta and "embedding" not in lk.lower():
+            q_obj = litem.get("quantization")
             model_meta[lk] = {
-                "modelKey": lk,
+                "modelKey": lms_mod.model_key(litem),
                 "path": litem.get("path") or lk,
                 "displayName": litem.get("displayName") or lk,
                 "maxContextLength": litem.get("maxContextLength") or litem.get("contextLength") or 32768,
                 "sizeBytes": litem.get("sizeBytes") or 0,
                 "paramsString": litem.get("paramsString") or "",
-                "quantization": "",
+                "quantization": q_obj.get("name") if isinstance(q_obj, dict) else str(q_obj or ""),
                 "vision": bool(litem.get("vision")),
                 "trainedForToolUse": bool(litem.get("trainedForToolUse")),
                 "loaded": True,
                 "loadedContextLength": litem.get("contextLength"),
                 "identifier": litem.get("identifier") or lk,
             }
+        if lk and lk not in chat:
+            chat.append(lk)
     current = cfg.get("model")
     if current and current not in chat and "embedding" not in current.lower():
         chat.insert(0, current)
     vision_models = []
     for m in chat:
         low = m.lower()
-        flagged = False
+        flagged = bool((model_meta.get(m) or {}).get("vision"))
         for item in disk:
             if not item.get("vision"):
                 continue
@@ -586,6 +595,17 @@ def provider_status(cfg):
         except Exception:
             pass
     return out
+
+
+def autostart_ollama(cfg):
+    """Start the configured daemon in either server mode, without loading a model."""
+    provider = (cfg.get("providers") or {}).get("ollama") or {}
+    if cfg.get("provider") != "ollama" or not provider.get("autostart", True):
+        return None
+    thread = threading.Thread(target=ollama_mgr.start_server, args=(cfg, 12.0),
+                              name="LH-ollama-start", daemon=True)
+    thread.start()
+    return thread
 
 
 def ensure_provider(cfg, wait=45.0):
@@ -1180,6 +1200,10 @@ class Handler(BaseHTTPRequestHandler):
             _json_response(self, plugins.status())
             return
 
+        if path == "/api/linger/status":
+            _json_response(self, linger_mod.status(load()))
+            return
+
         if path == "/api/plugins/catalog":
             _json_response(self, plugins.catalog())
             return
@@ -1565,6 +1589,11 @@ class Handler(BaseHTTPRequestHandler):
             "/api/scheduler/toggle": self.handle_scheduler_toggle,
             "/api/scheduler/delete": self.handle_scheduler_delete,
             "/api/scheduler/run": self.handle_scheduler_run,
+            "/api/linger/install": self.handle_linger_install,
+            "/api/linger/start": self.handle_linger_start,
+            "/api/linger/stop": self.handle_linger_stop,
+            "/api/linger/open": self.handle_linger_open,
+            "/api/linger/save": self.handle_linger_save,
             "/api/update/download": self.handle_update_download,
             "/api/notify/test": self.handle_notify_test,
             "/api/rag/index": self.handle_rag_index,
@@ -1746,6 +1775,11 @@ class Handler(BaseHTTPRequestHandler):
             _json_response(self, res, 200 if res.get("ok") else 400)
             return
         if path == "/api/ollama/load":
+            with RUNS_LOCK:
+                busy = any(not run.finished for run in RUNS.values())
+            if busy:
+                _json_response(self, {"ok": False, "error": "Сначала остановите текущую генерацию."}, 409)
+                return
             cfg = load()
             mname = str(body.get("model") or "").strip()
             res = ollama_mgr.load_model(mname, cfg)
@@ -1756,6 +1790,23 @@ class Handler(BaseHTTPRequestHandler):
                 save(cfg)
             _invalidate_probe()
             _json_response(self, res, 200 if res.get("ok") else 400)
+            return
+        if path == "/api/ollama/profile":
+            from . import ollama_tuning
+            if not isinstance(body.get("profile"), dict):
+                _json_response(self, {"ok": False, "error": "Нужен объект profile."}, 400)
+                return
+            with CONFIG_LOCK:
+                cfg = load()
+                cfg["ollama_load_profile"] = ollama_tuning.profile({"ollama_load_profile": body["profile"]})
+                if "context_tokens" in body:
+                    ctx = normalize_context(body["context_tokens"], cfg.get("context_tokens") or 8192)
+                    cfg["context_tokens"] = cfg["lms_context_length"] = ctx
+                save(cfg)
+            _invalidate_probe()
+            _json_response(self, {"ok": True, "profile": cfg["ollama_load_profile"],
+                                  "options": ollama_tuning.load_options(cfg),
+                                  "context_tokens": cfg["context_tokens"]})
             return
         if path == "/api/ollama/unload":
             res = ollama_mgr.unload_model(body.get("model", ""), load())
@@ -2987,6 +3038,29 @@ class Handler(BaseHTTPRequestHandler):
     def handle_scheduler_run(self, body):
         _json_response(self, scheduler_mod.run_now(body.get("id"), sync=bool(body.get("sync", False))))
 
+    def handle_linger_install(self, body):
+        res = linger_mod.install(load(), action=body.get("action") or "all")
+        _json_response(self, res, 200 if res.get("ok") else 400)
+
+    def handle_linger_start(self, body):
+        res = linger_mod.start(load(), wait=body.get("wait") or 8.0)
+        _json_response(self, res, 200 if res.get("ok") else 400)
+
+    def handle_linger_stop(self, body):
+        res = linger_mod.stop(load())
+        _json_response(self, res, 200 if res.get("ok") else 400)
+
+    def handle_linger_open(self, body):
+        res = linger_mod.open_ui(load())
+        _json_response(self, res, 200 if res.get("ok") else 400)
+
+    def handle_linger_save(self, body):
+        with CONFIG_LOCK:
+            cfg = load()
+            linger_mod.save_settings(cfg, body)
+            save(cfg)
+        _json_response(self, linger_mod.status(load()))
+
     def handle_update_download(self, body):
         _json_response(self, updater_mod.download_and_launch(
             installer_url=body.get("installer_url"),
@@ -3394,8 +3468,7 @@ def serve(cfg):
             except Exception:
                 pass
             try:
-                if current.get("provider") == "ollama" and ((current.get("providers") or {}).get("ollama") or {}).get("autostart", True):
-                    threading.Thread(target=ollama_mgr.start_server, args=(current, 12.0), daemon=True).start()
+                autostart_ollama(current)
             except Exception:
                 pass
             try:
@@ -3414,3 +3487,7 @@ def serve(cfg):
                 return
     finally:
         register_restarter(None)
+        try:
+            dashboard_mod.stop()
+        finally:
+            scheduler_mod.stop()
